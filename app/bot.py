@@ -36,6 +36,7 @@ COMMANDS = [
     ("start", "открыть учёт"),
     ("help", "справка: /help + вопрос — бот ответит сам"),
     ("blockers", "что мешает пакингам уйти в чаты"),
+    ("mail", "почта: подключена ли Gmail"),
     ("missing", "где инвойсы — фермы из листов без инвойса"),
     ("ai", "несколько файлов + объяснить словами"),
     ("fix", "исправить последний инвойс текстом"),
@@ -2713,6 +2714,37 @@ async def _send_items(items, sender, tg, resend_breakdown=False) -> int:
     return sent
 
 
+@dp.callback_query(F.data.startswith("mail:"), wr)
+async def mail_cb(c: CallbackQuery):
+    from . import mailin
+    if c.data == "mail:ok":
+        await c.answer("Принял — разбираю")
+        await mailin.approved(bot, dp, c)
+    else:
+        await c.answer("Ок, мусор")
+        try:
+            await c.message.edit_caption(caption=(c.message.caption or "") + "\n❌ мусор — в учёт не пошло",
+                                         reply_markup=None)
+        except Exception:
+            pass
+
+
+@dp.message(pv, wr, Command("mail"))
+async def mail_cmd(m: Message):
+    from . import mailin
+    if not mailin.enabled():
+        await m.answer("📧 Почта не подключена. В Bothost добавь переменные GMAIL_USER (адрес) и "
+                       "GMAIL_APP_PASSWORD (пароль приложения), потом «Перезапустить».")
+        return
+    try:
+        r = await asyncio.to_thread(mailin.check_login)
+        mode = ("каждый файл придёт с кнопками «✅ В учёт / ❌ Мусор» — в учёт только после ✅"
+                if mailin.APPROVE else "файлы от ферм и ТК из списка обрабатываются сами")
+        await m.answer(f"📧 Почта {mailin.USER}: вход {r}. Проверяю каждые 3 минуты; {mode}.")
+    except Exception as e:
+        await m.answer(f"📧 Не могу войти в {mailin.USER}: {e}")
+
+
 async def _tell_stuck(stuck: dict):
     """Say ONCE per invoice (and again if the reason changes) why its packing is not going to the chats."""
     from .api import SETTINGS, _settings
@@ -2764,7 +2796,13 @@ async def send_packing_lists():
     # (or «🚫 Инвойса не будет» was pressed). Late invoices of an already-sent shipment go as before.
     from . import kbreak
     try:
-        from .api import dedupe_guessed_awb
+        from .api import dedupe_guessed_awb, fix_planned_awb
+        for f in fix_planned_awb():
+            for uid in _money_people():
+                try:
+                    await bot.send_message(uid, f"🔧 {f}")
+                except Exception:
+                    pass
         fixed = dedupe_guessed_awb()
         for f in fixed:
             for uid in _money_people():

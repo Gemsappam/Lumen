@@ -708,6 +708,12 @@ async def lifespan(app):
         from .bot import scheduler_loop
         tasks.append(asyncio.create_task(scheduler_loop()))
         tasks.append(asyncio.create_task(_once_recalc_true_rate()))
+        from . import mailin
+        from .bot import _money_people
+        from . import roles as _roles
+        _mail_to = lambda: [u["tg_id"] for u in sorted(_roles.users(), key=lambda u: u["role"] != "super")
+                            if u["role"] in ("sys", "super")]
+        tasks.append(asyncio.create_task(mailin.mail_loop(bot, dp, _mail_to)))
         from . import reader
         if not reader.enabled():
             print("[lumen] бот-читатель ВЫКЛЮЧЕН: в .env нет READER_BOT_TOKEN", flush=True)
@@ -734,7 +740,7 @@ async def lifespan(app):
             print(f"[lumen] backup on shutdown failed: {e}", flush=True)
 
 
-VERSION = "2026-11-19b · лишняя закупка брокера на чужом MAWB снимается сама; NoneType startswith"
+VERSION = "2026-11-27a · плановый MAWB из инвойса сам переезжает на рейс из листа; Pinanjota = Meral"
 
 
 async def _once_recalc_true_rate():

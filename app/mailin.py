@@ -1,0 +1,269 @@
+"""
+Invoices straight from Gmail — nobody has to upload them.
+
+Every few minutes the bot reads the mailbox over IMAP (app password), takes the attachments of NEW letters
+(PDF, photo, Excel, Word) and pushes each one through exactly the same pipeline as a file sent in Telegram:
+the file is posted to the person's chat with «📧 from whom · subject», then handled as if they had sent it.
+So all the usual answers, buttons, drafts and «Отменить» work the same.
+
+Bothost variables:
+  GMAIL_USER          the address, e.g. lumen.invoices@gmail.com
+  GMAIL_APP_PASSWORD  16-letter app password (Google account → Security → App passwords)
+  GMAIL_TO            optional: Telegram id who gets the files (default: the first «sys» user)
+  GMAIL_ONLY_FROM     optional: MORE senders/domains to take, besides the built-in list (KNOWN)
+  GMAIL_APPROVE       1 (default) = each file comes with «✅ В учёт / ❌ Мусор», nothing touches the books
+                      until approved; 0 = files from the list go straight in
+  GMAIL_FORWARDERS    optional: our own addresses that forward letters by hand — everything from them is taken
+"""
+import asyncio
+import email
+import imaplib
+import os
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from email.header import decode_header, make_header
+from email.utils import parseaddr, parsedate_to_datetime
+
+USER = os.getenv("GMAIL_USER", "").strip()
+PASS = os.getenv("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
+TO = os.getenv("GMAIL_TO", "").strip()
+ONLY = [x.strip().lower() for x in os.getenv("GMAIL_ONLY_FROM", "").split(",") if x.strip()]
+APPROVE = os.getenv("GMAIL_APPROVE", "1").strip() != "0"   # 1 = every file waits for «✅ В учёт» (first month)
+FORWARDERS = [x.strip().lower() for x in os.getenv("GMAIL_FORWARDERS", "").split(",") if x.strip()]
+EVERY_SEC = 180
+
+# Who we take letters from (brother's list, 22.11.2026). A company domain = everyone at it;
+# a gmail-type address = only that address. GMAIL_ONLY_FROM adds more.
+KNOWN = [
+    # ТК Москва / Floratrack (Церера)
+    "ftbalance.com", "ftconsolidation.com",
+    # cargo: statements, breakdowns, pre-alerts
+    "logiztik.com", "efl.global", "expolanka.com",
+    # farms
+    "logistics.condorandino@gmail.com", "tambuzi.co.ke", "kikwetuflowers.com", "nextwaveimpex.co.ke",
+    "konejera.com", "nikitaflowers.com", "meralflowers64@gmail.com", "coordinacion.sarajosflowers@gmail.com",
+    "boooris66@gmail.com", "barakaroses.com", "biflorica.com", "zeeflora.com", "americanflowersmedellin.com",
+    "redlandsroses.co.ke", "stefaniabuitron22@gmail.com", "provefrut.com", "rosasdelviento91@gmail.com",
+    "daleflora.co.ke", "josarflor@mg.unosof.com", "josarflor.com", "quickbooks@notification.intuit.com",
+] + ONLY
+KEYWORDS = re.compile(r"pre[\s-]?alert|packing\s*list|statement|\bsoa\b|invoice|proforma|flight\s*docs?|breakdown|"
+                      r"shipping\s*doc|credit\s*note|sole\s*trader|factura|задержк|вылет|awb|mawb|инвойс|разбивк", re.I)
+NOTE_ONLY = re.compile(r"pre[\s-]?alert|задержк|delay|вылет", re.I)   # text-only letters worth a ping
+
+
+def _known(addr: str) -> bool:
+    a = (addr or "").lower()
+    return any(a == k or a.endswith("@" + k) or a.endswith("." + k) for k in KNOWN)
+OK_EXT = (".pdf", ".xlsx", ".xls", ".docx", ".doc", ".jpg", ".jpeg", ".png")
+SKIP_NAME = re.compile(r"^(image\d*|logo|signature|outlook|banner|icon)[\w-]*\.(png|jpe?g|gif)$", re.I)
+
+
+def enabled() -> bool:
+    return bool(USER and PASS)
+
+
+def _dec(s) -> str:
+    try:
+        return str(make_header(decode_header(s or "")))
+    except Exception:
+        return s or ""
+
+
+def _fetch_new(since_ts: float, seen: set) -> list:
+    """-> [(msg_key, sender, subject, [(filename, bytes)], text_note)] for our letters newer than since_ts."""
+    out = []
+    M = imaplib.IMAP4_SSL("imap.gmail.com", 993)
+    try:
+        M.login(USER, PASS)
+        M.select("INBOX", readonly=True)            # never marks anything read / moves anything
+        day = (datetime.fromtimestamp(since_ts, timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
+        typ, data = M.uid("search", None, f"(SINCE {day})")
+        uids = (data[0] or b"").split()[-60:]
+        for uid in uids:
+            typ, msgd = M.uid("fetch", uid, "(RFC822)")
+            if typ != "OK" or not msgd or not msgd[0]:
+                continue
+            msg = email.message_from_bytes(msgd[0][1])
+            key = (msg.get("Message-ID") or f"uid-{uid.decode()}").strip()
+            if key in seen:
+                continue
+            try:
+                dt = parsedate_to_datetime(msg.get("Date"))
+                if dt.tzinfo is None:                # «-0000» = UTC, not server local time
+                    dt = dt.replace(tzinfo=timezone.utc)
+                when = dt.timestamp()
+            except Exception:
+                when = time.time()
+            if when < since_ts:
+                seen.add(key)
+                continue
+            sender = parseaddr(msg.get("From") or "")[1].lower()
+            subject = _dec(msg.get("Subject"))
+            if sender == USER.lower():
+                seen.add(key)
+                continue
+            body = ""
+            for part in msg.walk():
+                if part.get_content_type() == "text/plain" and not part.get_filename():
+                    try:
+                        body += (part.get_payload(decode=True) or b"").decode(part.get_content_charset() or "utf-8", "ignore")
+                    except Exception:
+                        pass
+            # a letter FORWARDED by hand comes «from» the forwarder: look for the real sender inside it
+            inner = [a for a in re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", body[:4000]) if _known(a)]
+            files = []
+            for part in msg.walk():
+                fn = _dec(part.get_filename() or "")
+                if not fn or not fn.lower().endswith(OK_EXT):
+                    continue
+                data = part.get_payload(decode=True) or b""
+                if SKIP_NAME.match(fn) or (fn.lower().endswith((".png", ".jpg", ".jpeg")) and len(data) < 40_000):
+                    continue                          # logos / signatures, not documents
+                files.append((fn, data))
+            hit = KEYWORDS.search(subject + " " + " ".join(f for f, _ in files))
+            if _known(sender) or any(sender == f for f in FORWARDERS) or inner:
+                who = sender if _known(sender) else (inner[0] if inner else sender)
+                trust = ""
+            elif hit and files:
+                who, trust = sender, "⚠️ новый отправитель · "
+            else:
+                seen.add(key)                         # not ours: newsletters, spam, personal
+                continue
+            note = ""
+            if not files and NOTE_ONLY.search(subject + " " + body[:300]):
+                note = re.sub(r"\s+", " ", body).strip()[:600]
+            if not files and not note:
+                seen.add(key)
+                continue
+            out.append((key, trust + who, subject, files, note))
+            continue
+    finally:
+        try:
+            M.logout()
+        except Exception:
+            pass
+    return out
+
+
+def check_login() -> str:
+    M = imaplib.IMAP4_SSL("imap.gmail.com", 993)
+    try:
+        M.login(USER, PASS)
+        return "ok"
+    finally:
+        try:
+            M.logout()
+        except Exception:
+            pass
+
+
+async def _deliver(bot, dp, uid: int, sender: str, subject: str, fn: str, data: bytes):
+    """Post the file into the person's chat, then handle it exactly as if they had sent it."""
+    from aiogram.types import BufferedInputFile, Update, User
+    cap = f"📧 {sender} · {subject}"[:900]
+    sent = await bot.send_document(uid, BufferedInputFile(data, fn), caption=cap, disable_notification=True)
+    fake = sent.model_copy(update={"from_user": User(id=uid, is_bot=False, first_name="Почта"),
+                                   "caption": None, "forward_origin": None})
+    await dp.feed_update(bot, Update(update_id=int(time.time() * 1000) % 2_000_000_000, message=fake))
+
+
+def approve_kb():
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ В учёт", callback_data="mail:ok"),
+                                                  InlineKeyboardButton(text="❌ Мусор", callback_data="mail:no")]])
+
+
+async def _offer(bot, uid: int, sender: str, subject: str, fn: str, data: bytes):
+    """Approval mode: show the file with two buttons; nothing is read into the books yet."""
+    from aiogram.types import BufferedInputFile
+    await bot.send_document(uid, BufferedInputFile(data, fn), caption=f"📧 {sender} · {subject}"[:1000],
+                            reply_markup=approve_kb())
+
+
+async def approved(bot, dp, cb):
+    """«✅ В учёт» pressed: hand the very file in that message to the normal pipeline, as if the approver sent it."""
+    from aiogram.types import Update
+    m = cb.message
+    try:
+        await m.edit_caption(caption=(m.caption or "") + "\n✅ принято в учёт", reply_markup=None)
+    except Exception:
+        pass
+    fake = m.model_copy(update={"from_user": cb.from_user, "caption": None, "forward_origin": None,
+                                "reply_markup": None})
+    await dp.feed_update(bot, Update(update_id=int(time.time() * 1000) % 2_000_000_000, message=fake))
+
+
+async def mail_loop(bot, dp, recipients):
+    """recipients(): -> list of Telegram ids (first one gets the files when GMAIL_TO is not set)."""
+    from .api import SETTINGS, _settings
+    import json
+    if not enabled():
+        print("[lumen] mail: off (GMAIL_USER / GMAIL_APP_PASSWORD not set)", flush=True)
+        return
+    st = _settings()
+    if not st.get("gmail_since"):                     # first start: only letters from now on, not the whole inbox
+        st["gmail_since"] = time.time() - 3600
+        SETTINGS.write_text(json.dumps(st, ensure_ascii=False))
+    told_fail = False
+    await asyncio.sleep(30)
+    while True:
+        try:
+            st = _settings()
+            seen = set(st.get("gmail_seen") or [])
+            letters = await asyncio.to_thread(_fetch_new, float(st.get("gmail_since") or time.time()), seen)
+            uid = int(TO) if TO.isdigit() else (recipients() or [None])[0]
+            import hashlib
+            hashes = list(st.get("gmail_hashes") or [])
+            for key, sender, subject, files, note in letters:
+                if note and uid:
+                    try:
+                        await bot.send_message(uid, f"📧 {sender} · {subject}\n{note}")
+                    except Exception:
+                        pass
+                for fn, data in files:
+                    h = hashlib.sha1(data).hexdigest()[:16]
+                    if h in hashes:
+                        continue                      # the very same file came again (another letter / re-send)
+                    hashes.append(h)
+                    if uid and APPROVE:
+                        try:
+                            await _offer(bot, uid, sender, subject, fn, data)
+                        except Exception as e:
+                            print(f"[lumen] mail offer {fn}: {e}", flush=True)
+                    elif uid and sender.startswith("⚠️"):
+                        # unknown sender: show the file, but DON'T let it touch the books
+                        try:
+                            from aiogram.types import BufferedInputFile
+                            await bot.send_document(uid, BufferedInputFile(data, fn), caption=(
+                                f"📧 {sender} · {subject}\nНе обрабатывал: отправителя нет в списке. "
+                                "Если это наш документ — перешли его боту, и он разберёт.")[:1000])
+                        except Exception as e:
+                            print(f"[lumen] mail unknown {fn}: {e}", flush=True)
+                    elif uid:
+                        try:
+                            await _deliver(bot, dp, uid, sender, subject, fn, data)
+                        except Exception as e:
+                            print(f"[lumen] mail deliver {fn}: {e}", flush=True)
+                            try:
+                                await bot.send_message(uid, f"📧 Не смог обработать «{fn}» из письма {sender}: {e}")
+                            except Exception:
+                                pass
+                seen.add(key)
+            st = _settings()
+            st["gmail_seen"] = list(seen)[-800:]
+            st["gmail_hashes"] = hashes[-800:]
+            SETTINGS.write_text(json.dumps(st, ensure_ascii=False))
+            told_fail = False
+        except imaplib.IMAP4.error as e:
+            print(f"[lumen] mail login: {e}", flush=True)
+            if not told_fail:
+                told_fail = True
+                for u in recipients()[:1]:
+                    try:
+                        await bot.send_message(u, f"📧 Не могу войти в почту {USER}: {e}. Проверь пароль приложения в Bothost.")
+                    except Exception:
+                        pass
+        except Exception as e:
+            print(f"[lumen] mail: {e}", flush=True)
+        await asyncio.sleep(EVERY_SEC)

@@ -183,9 +183,28 @@ def _farm_keys(s, farm: str) -> set:
     keys = {_norm_name(farm)}
     for f in s.exec(select(Farm)).all():
         names = [f.name] + [a for a in f.aliases.split(",") if a.strip()]
-        if _norm_name(farm) in {_norm_name(n) for n in names}:
+        if _norm_name(farm) in {_norm_name(n) for n in names} or any(_close_name(farm, n) for n in names):
             keys |= {_norm_name(n) for n in names}
     return keys
+
+
+def _close_name(a: str, b: str) -> bool:
+    """Same farm written a bit differently in a list: one typo in a long name («Pinajota» / «Pinanjota»),
+    or every word of a 2+-word alias found in the name («Pinanjota Ramon» ⊂ «Pinanjota Coyago Segundo Ramon»)."""
+    na, nb = _norm_name(a), _norm_name(b)
+    if not na or not nb:
+        return False
+    if min(len(na), len(nb)) >= 10 and abs(len(na) - len(nb)) <= 1:
+        if len(na) == len(nb):
+            if sum(x != y for x, y in zip(na, nb)) <= 1:
+                return True
+        else:
+            lo, hi = (na, nb) if len(na) < len(nb) else (nb, na)
+            if any(hi[:i] + hi[i + 1:] == lo for i in range(len(hi))):
+                return True
+    wa = {w for w in re.findall(r"[a-zа-яё0-9]+", a.lower()) if len(w) >= 4}
+    wb = [w for w in re.findall(r"[a-zа-яё0-9]+", b.lower()) if len(w) >= 4]
+    return len(wb) >= 2 and all(w in wa for w in wb)
 
 
 def _kg_for(s, farm: str, farm_kg: dict):
@@ -3049,6 +3068,44 @@ def dedupe_guessed_awb() -> list[str]:
                     i.weight_kg = None
                     s.add(i)
                     out.append(f"{farm} (закупка {i.ext_id or i.id})")
+        s.commit()
+    if out:
+        from .backup import mark_dirty
+        mark_dirty()
+    return out
+
+
+def fix_planned_awb() -> list[str]:
+    """Farms print the PLANNED flight on the invoice (e.g. 176-66011433), the boxes actually fly another MAWB
+    (369-11770113). If the invoice's MAWB is unknown to us (no consolidation list, no freight bill, no weights)
+    and exactly one unsent consolidation list has this farm with no invoice — that's its real flight."""
+    from . import kbreak
+    from .models import AwbWeights
+    out = []
+    st = kbreak._state()
+    with session() as s:
+        invs = s.exec(select(Invoice)).all()
+        known = set(st) | {norm_awb(l.awb) for l in s.exec(select(Logistics)).all() if l.awb} | \
+                {norm_awb(w.awb) for w in s.exec(select(AwbWeights)).all()}
+        have = {}
+        for i in invs:
+            have.setdefault(norm_awb(i.awb or ""), set()).add(_norm_name(i.farm))
+        for i in invs:
+            k = norm_awb(i.awb or "")
+            if not k or k in known or i.arrived_at or i.packing_sent or i.via_broker:
+                continue
+            keys = _farm_keys(s, i.farm)
+            cands = [kk for kk, v in st.items() if not v.get("sent")
+                     and any(_farm_keys(s, f["farm"]) & keys for f in v.get("farms", []))
+                     and not (keys & have.get(kk, set()))]
+            if len(cands) != 1:
+                continue
+            new = st[cands[0]].get("awb") or cands[0]
+            from .autolog import log as _alog
+            if _alog(s, i, "awb", new, f"в инвойсе плановый рейс {i.awb}, а коробки фермы — в листе {new}"):
+                s.add(i)
+                have.setdefault(cands[0], set()).add(_norm_name(i.farm))
+                out.append(f"{i.farm} № {i.invoice_no}: MAWB {k[:3]}-{k[3:]} → {new} (по консолидационному листу)")
         s.commit()
     if out:
         from .backup import mark_dirty
