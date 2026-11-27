@@ -9,6 +9,7 @@ So all the usual answers, buttons, drafts and «Отменить» work the same
 Bothost variables:
   GMAIL_USER          the address, e.g. lumen.invoices@gmail.com
   GMAIL_APP_PASSWORD  16-letter app password (Google account → Security → App passwords)
+  GMAIL_IMAP_HOST     optional: if the mailbox is not Gmail (default imap.gmail.com)
   GMAIL_TO            optional: Telegram id who gets the files (default: the first «sys» user)
   GMAIL_ONLY_FROM     optional: MORE senders/domains to take, besides the built-in list (KNOWN)
   GMAIL_APPROVE       1 (default) = each file comes with «✅ В учёт / ❌ Мусор», nothing touches the books
@@ -26,6 +27,7 @@ from email.header import decode_header, make_header
 from email.utils import parseaddr, parsedate_to_datetime
 
 USER = os.getenv("GMAIL_USER", "").strip()
+HOST = os.getenv("GMAIL_IMAP_HOST", "imap.gmail.com").strip()   # other providers: imap.yandex.com, outlook.office365.com…
 PASS = os.getenv("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
 TO = os.getenv("GMAIL_TO", "").strip()
 ONLY = [x.strip().lower() for x in os.getenv("GMAIL_ONLY_FROM", "").split(",") if x.strip()]
@@ -73,7 +75,7 @@ def _dec(s) -> str:
 def _fetch_new(since_ts: float, seen: set) -> list:
     """-> [(msg_key, sender, subject, [(filename, bytes)], text_note)] for our letters newer than since_ts."""
     out = []
-    M = imaplib.IMAP4_SSL("imap.gmail.com", 993)
+    M = imaplib.IMAP4_SSL(HOST, 993)
     try:
         M.login(USER, PASS)
         M.select("INBOX", readonly=True)            # never marks anything read / moves anything
@@ -147,7 +149,7 @@ def _fetch_new(since_ts: float, seen: set) -> list:
 
 
 def check_login() -> str:
-    M = imaplib.IMAP4_SSL("imap.gmail.com", 993)
+    M = imaplib.IMAP4_SSL(HOST, 993)
     try:
         M.login(USER, PASS)
         return "ok"
@@ -170,27 +172,92 @@ async def _deliver(bot, dp, uid: int, sender: str, subject: str, fn: str, data: 
 
 def approve_kb():
     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ В учёт", callback_data="mail:ok"),
-                                                  InlineKeyboardButton(text="❌ Мусор", callback_data="mail:no")]])
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Газуем", callback_data="mail:ok"),
+         InlineKeyboardButton(text="✏️ Поправить", callback_data="mail:edit"),
+         InlineKeyboardButton(text="❌ Мусор", callback_data="mail:no")]])
+
+
+PREVIEW_TOOL = {
+    "name": "doc_preview",
+    "description": "Что это за документ — коротко, для подтверждения человеком.",
+    "input_schema": {"type": "object", "properties": {
+        "kind": {"type": "string", "enum": ["farm_invoice", "proforma", "credit_note", "packing_list", "statement",
+                                            "breakdown", "prealert", "freight_bill", "awb", "other"]},
+        "farm": {"type": ["string", "null"], "description": "ферма / отправитель документа"},
+        "number": {"type": ["string", "null"], "description": "номер инвойса / документа"},
+        "amount_usd": {"type": ["number", "null"]},
+        "mawb": {"type": ["string", "null"], "description": "MAWB/AWB, если есть: 369-11770113"},
+        "boxes": {"type": ["integer", "null"]},
+        "summary": {"type": "string", "description": "одна строка по-русски: что это и что важно"}},
+        "required": ["kind", "summary"]},
+}
+KIND_RU = {"farm_invoice": "инвойс фермы", "proforma": "проформа", "credit_note": "кредит-нота",
+           "packing_list": "пакинг-лист", "statement": "выписка (statement)", "breakdown": "разбивка рейса",
+           "prealert": "pre-alert", "freight_bill": "счёт за логистику", "awb": "авианакладная AWB", "other": "другое"}
+
+
+async def preview(fn: str, data: bytes, sender: str, subject: str) -> str:
+    """One cheap look by the AI before anything is written: «I think this is …»."""
+    from . import ai
+    low = fn.lower()
+    try:
+        if low.endswith((".xlsx", ".xls")):
+            from .xltext import excel_to_text
+            content = [{"type": "text", "text": "Документ (таблица из Excel):\n" + excel_to_text(data, fn)[:20000]}]
+        elif low.endswith(".pdf"):
+            content = ai._blocks(data, "application/pdf")[:2]
+        elif low.endswith((".jpg", ".jpeg", ".png")):
+            content = [ai._block(data, "image/jpeg" if low.endswith(("jpg", "jpeg")) else "image/png")]
+        else:
+            return ""
+        content = content + [{"type": "text", "text": f"Письмо от {sender}, тема «{subject}», файл «{fn}». Что это?"}]
+        d = await ai._structured(ai.PARSE_MODEL, "Ты помощник импортёра цветов (Lumen): разбираешь входящую почту "
+                                 "от ферм, карго (EFL, Expolanka, Logiztik) и ТК Москва (Floratrack).",
+                                 content, PREVIEW_TOOL, 600)
+    except Exception as e:
+        print(f"[lumen] mail preview {fn}: {e}", flush=True)
+        return ""
+    bits = [KIND_RU.get(d.get("kind"), "документ")]
+    if d.get("farm"):
+        bits.append(str(d["farm"]))
+    if d.get("number"):
+        bits.append(f"№ {d['number']}")
+    if d.get("amount_usd"):
+        bits.append(f"${d['amount_usd']:,.2f}".replace(",", " "))
+    if d.get("boxes"):
+        bits.append(f"{d['boxes']} кор.")
+    bits.append(f"MAWB {d['mawb']}" if d.get("mawb") else "MAWB не указан")
+    s = " · ".join(bits)
+    if d.get("summary"):
+        s += f"\n{d['summary']}"
+    return s
 
 
 async def _offer(bot, uid: int, sender: str, subject: str, fn: str, data: bytes):
-    """Approval mode: show the file with two buttons; nothing is read into the books yet."""
+    """Approval mode: «пришло то-то, я думаю это то-то — газуем?». Nothing is written yet."""
     from aiogram.types import BufferedInputFile
-    await bot.send_document(uid, BufferedInputFile(data, fn), caption=f"📧 {sender} · {subject}"[:1000],
-                            reply_markup=approve_kb())
+    guess = await preview(fn, data, sender, subject)
+    cap = f"📧 Пришло от {sender}\n«{subject}»"
+    cap += (f"\n\nДумаю, это: {guess}" if guess else "") + "\n\nГазуем? Если что-то не так — «✏️ Поправить»."
+    await bot.send_document(uid, BufferedInputFile(data, fn), caption=cap[:1020], reply_markup=approve_kb())
 
 
-async def approved(bot, dp, cb):
-    """«✅ В учёт» pressed: hand the very file in that message to the normal pipeline, as if the approver sent it."""
+EDITWAIT: dict = {}      # approver -> the mail message whose file waits for his correction text
+
+
+async def approved(bot, dp, cb, note: str | None = None, m=None, user=None):
+    """«✅ Газуем» (or the text after «✏️ Поправить»): hand the very file in that message to the normal pipeline,
+    as if the approver sent it — with his correction as the caption, if any."""
     from aiogram.types import Update
-    m = cb.message
+    m = m or cb.message
+    user = user or cb.from_user
     try:
-        await m.edit_caption(caption=(m.caption or "") + "\n✅ принято в учёт", reply_markup=None)
+        await m.edit_caption(caption=(m.caption or "").split("\n\nГазуем?")[0]
+                             + ("\n✅ в учёт" + (f" с правкой: {note}" if note else "")), reply_markup=None)
     except Exception:
         pass
-    fake = m.model_copy(update={"from_user": cb.from_user, "caption": None, "forward_origin": None,
-                                "reply_markup": None})
+    fake = m.model_copy(update={"from_user": user, "caption": note, "forward_origin": None, "reply_markup": None})
     await dp.feed_update(bot, Update(update_id=int(time.time() * 1000) % 2_000_000_000, message=fake))
 
 

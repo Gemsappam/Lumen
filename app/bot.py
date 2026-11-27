@@ -22,6 +22,7 @@ bot = Bot(BOT_TOKEN) if BOT_TOKEN else None
 dp = Dispatcher()
 pv = F.chat.type == "private"          # every dp.message handler is private-only; groups -> `grp` router
 from . import roles
+from . import mailin as _mailin
 ops = F.from_user.id.func(lambda i: roles.role_of(i) is not None)          # any registered user
 wr = F.from_user.id.func(lambda i: roles.can_write(roles.role_of(i)))       # sys + super
 sysf = F.from_user.id.func(lambda i: roles.role_of(i) == "sys")
@@ -100,6 +101,17 @@ async def on_error(event):
 
 
 TRUCK_TEXT = F.text.func(lambda t: bool(re.search(r"товар\s+забран|едет на склад|время прибытия|прошла границу", t or "", re.I)))
+
+
+@dp.message(pv, wr, F.text, F.from_user.id.func(lambda i: i in _mailin.EDITWAIT))
+async def mail_edit_text(m: Message):
+    """Text after «✏️ Поправить» on a mail file = the instruction for reading that file."""
+    from . import mailin
+    src = mailin.EDITWAIT.pop(m.from_user.id, None)
+    if (m.text or "").strip().lower() in ("/cancel", "отмена"):
+        await m.answer("Ок, файл из почты жду дальше — кнопки под ним работают.")
+        return
+    await mailin.approved(bot, dp, None, note=m.text.strip(), m=src, user=m.from_user)
 
 
 @dp.message(pv, wr, TRUCK_TEXT)
@@ -2718,13 +2730,20 @@ async def _send_items(items, sender, tg, resend_breakdown=False) -> int:
 async def mail_cb(c: CallbackQuery):
     from . import mailin
     if c.data == "mail:ok":
-        await c.answer("Принял — разбираю")
+        await c.answer("Газуем — разбираю")
+        mailin.EDITWAIT.pop(c.from_user.id, None)
         await mailin.approved(bot, dp, c)
+    elif c.data == "mail:edit":
+        mailin.EDITWAIT[c.from_user.id] = c.message
+        await c.answer()
+        await c.message.reply("✏️ Напиши одним сообщением, что поправить — например «это инвойс Meral, MAWB 369-11770113» "
+                              "или «это корректировка инвойса 033». Разберу файл с твоей правкой. /cancel — передумал.")
     else:
         await c.answer("Ок, мусор")
+        mailin.EDITWAIT.pop(c.from_user.id, None)
         try:
-            await c.message.edit_caption(caption=(c.message.caption or "") + "\n❌ мусор — в учёт не пошло",
-                                         reply_markup=None)
+            await c.message.edit_caption(caption=(c.message.caption or "").split("\n\nГазуем?")[0]
+                                         + "\n❌ мусор — в учёт не пошло", reply_markup=None)
         except Exception:
             pass
 
