@@ -880,6 +880,16 @@ async def _route_invoice(uid: int, out: dict, caption: str, note, warn: str, pre
         hint = " ".join([caption or "", " ".join(out.get("warnings") or [])])
         same = [(d, find_correction_target(d, hint)) for d in subs]
         same = [(d, inv) for d, inv in same if inv]
+        # the very same invoice again (re-sent by the farm, came by mail AND by hand…): nothing to do
+        ident = [(d, inv) for d, inv in same if _same_content(d, inv["id"])]
+        if ident:
+            same = [x for x in same if x not in ident]
+            subs = [d for d in subs if not any(d is dd for dd, _ii in ident)]
+            await _send(uid, pre + "✅ Уже в учёте, точно такой же — ничего не менял, дубль не создаю:\n" + "\n".join(
+                f"• {ii['farm']} № {ii['invoice_no']} ({ii['where']})" for _dd, ii in ident), None, note)
+            if not subs:
+                return
+            note = None
         if same and "новый" not in caption.lower():
             rest = [d for d in subs if not any(d is dd for dd, _ii in same)]
             CORR[uid] = {"pairs": [(save_draft(dd), ii["id"]) for dd, ii in same], "rest": rest,
@@ -998,6 +1008,27 @@ def _inv_totals(inv_id: int):
             lines = [{"stems": l.stems, "boxes": l.boxes} for l in s.exec(select(Line).where(Line.invoice_id == inv_id)).all()]
         bx = json.loads(inv.boxes_json) if inv.boxes_json else []
     return _d_totals({"lines": lines, "boxes_detail": bx})
+
+
+def _same_content(d: dict, inv_id: int) -> bool:
+    """Is this reading identical to the booked invoice (same total, same lines)?"""
+    from .models import Invoice
+    with session() as s:
+        inv = s.get(Invoice, inv_id)
+        if not inv:
+            return False
+        have = sorted((re.sub(r"\W", "", (l.name or "").lower()), int(l.stems or 0), round(float(l.price_usd or 0), 3))
+                      for l in s.exec(select(Line).where(Line.invoice_id == inv_id)).all())
+        tot = inv.invoice_total_usd
+    new = sorted((re.sub(r"\W", "", (l.get("name") or "").lower()), int(l.get("stems") or 0),
+                  round(float(l.get("price_usd") or 0), 3)) for l in d.get("lines") or [] if (l.get("stems") or 0) > 0)
+    same_total = tot is not None and d.get("invoice_total_usd") is not None and abs(tot - d["invoice_total_usd"]) < 0.01
+    if not same_total:
+        return False
+    if have == new:
+        return True
+    # names read a bit differently, but stems and prices match line by line -> the same invoice
+    return sorted(x[1:] for x in have) == sorted(x[1:] for x in new) and len(have) > 0
 
 
 def _booked_for(up_id: int, subs: list) -> list:
