@@ -37,7 +37,8 @@ COMMANDS = [
     ("start", "открыть учёт"),
     ("help", "справка: /help + вопрос — бот ответит сам"),
     ("blockers", "что мешает пакингам уйти в чаты"),
-    ("mail", "почта: подключена ли Gmail"),
+    ("mail", "почта: что пришло и почему"),
+    ("mail_rescan", "перечитать почту за 48 часов"),
     ("missing", "где инвойсы — фермы из листов без инвойса"),
     ("ai", "несколько файлов + объяснить словами"),
     ("fix", "исправить последний инвойс текстом"),
@@ -2752,16 +2753,43 @@ async def mail_cb(c: CallbackQuery):
 async def mail_cmd(m: Message):
     from . import mailin
     if not mailin.enabled():
-        await m.answer("📧 Почта не подключена. В Bothost добавь переменные GMAIL_USER (адрес) и "
-                       "GMAIL_APP_PASSWORD (пароль приложения), потом «Перезапустить».")
+        await m.answer("📧 Почта не подключена: в Bothost нет GMAIL_USER / GMAIL_APP_PASSWORD (или бот не перезапущен).")
         return
     try:
         r = await asyncio.to_thread(mailin.check_login)
-        mode = ("каждый файл придёт с кнопками «✅ В учёт / ❌ Мусор» — в учёт только после ✅"
-                if mailin.APPROVE else "файлы от ферм и ТК из списка обрабатываются сами")
-        await m.answer(f"📧 Почта {mailin.USER}: вход {r}. Проверяю каждые 3 минуты; {mode}.")
     except Exception as e:
-        await m.answer(f"📧 Не могу войти в {mailin.USER}: {e}")
+        r = f"НЕ ВХОДИТ: {e}"
+    to = mailin.STATUS.get("to")
+    who = next((u["name"] for u in roles.users() if u["tg_id"] == to), to)
+    mode = "с кнопками «Газуем / Поправить / Мусор»" if mailin.APPROVE else "сразу в учёт (без кнопок)"
+    lines = [f"📧 {mailin.USER}: вход {r}",
+             f"Файлы получает: {who} · {mode}",
+             f"Последняя проверка: {mailin.STATUS.get('last_check') or 'ещё не было'}"
+             + (f"\n⚠️ Ошибка: {mailin.STATUS['last_error']}" if mailin.STATUS.get("last_error") else "")]
+    if mailin.LOG:
+        lines.append("\nПоследние письма:")
+        lines += [f"• {d} · {s} · «{sub}» → {w}" for d, s, sub, w in mailin.LOG[-12:]]
+    else:
+        lines.append("\nС момента запуска подходящих писем не видел.")
+    lines.append("\n/mail_rescan — перечитать письма за 48 ч (если пришли до подключения)")
+    await m.answer("\n".join(lines)[:4000])
+
+
+@dp.message(pv, wr, Command("mail_rescan", "mail_check"))
+async def mail_rescan_cmd(m: Message):
+    from . import mailin
+    if not mailin.enabled():
+        await m.answer("📧 Почта не подключена.")
+        return
+    if (m.text or "").startswith("/mail_rescan"):
+        parts = (m.text or "").split()
+        hours = float(parts[1]) if len(parts) > 1 and parts[1].replace(".", "").isdigit() else 48
+        mailin.rescan(hours)
+        await m.answer(f"📧 Перечитываю письма за {hours:g} ч. Через минуту — /mail, там будет видно, что нашёл. "
+                       "Повторные файлы, которые уже приходили, второй раз не пришлю.")
+    else:
+        mailin.WAKE.set()
+        await m.answer("📧 Проверяю почту прямо сейчас. Через минуту — /mail.")
 
 
 async def _tell_stuck(stuck: dict):

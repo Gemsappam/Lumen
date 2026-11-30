@@ -61,6 +61,15 @@ OK_EXT = (".pdf", ".xlsx", ".xls", ".docx", ".doc", ".jpg", ".jpeg", ".png")
 SKIP_NAME = re.compile(r"^(image\d*|logo|signature|outlook|banner|icon)[\w-]*\.(png|jpe?g|gif)$", re.I)
 
 
+LOG: list = []            # last letters and what was done with them — shown by /mail
+STATUS: dict = {"last_check": None, "last_error": None, "to": None}
+
+
+def _log(sender, subject, what):
+    LOG.append((datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m %H:%M"), sender, (subject or "")[:50], what))
+    del LOG[:-25]
+
+
 def enabled() -> bool:
     return bool(USER and PASS)
 
@@ -99,6 +108,7 @@ def _fetch_new(since_ts: float, seen: set) -> list:
                 when = time.time()
             if when < since_ts:
                 seen.add(key)
+                _log(parseaddr(msg.get("From") or "")[1], _dec(msg.get("Subject")), "старше момента подключения — пропущено")
                 continue
             sender = parseaddr(msg.get("From") or "")[1].lower()
             subject = _dec(msg.get("Subject"))
@@ -131,12 +141,15 @@ def _fetch_new(since_ts: float, seen: set) -> list:
                 who, trust = sender, "⚠️ новый отправитель · "
             else:
                 seen.add(key)                         # not ours: newsletters, spam, personal
+                _log(sender, subject, "не из списка и без ключевых слов/файлов — пропущено"
+                     if not files else "файл есть, но отправитель не из списка и нет ключевых слов — пропущено")
                 continue
             note = ""
             if not files and NOTE_ONLY.search(subject + " " + body[:300]):
                 note = re.sub(r"\s+", " ", body).strip()[:600]
             if not files and not note:
                 seen.add(key)
+                _log(sender, subject, "из списка, но нет вложений (PDF/Excel/фото) — пропущено. Ссылка вместо файла?")
                 continue
             out.append((key, trust + who, subject, files, note))
             continue
@@ -243,6 +256,20 @@ async def _offer(bot, uid: int, sender: str, subject: str, fn: str, data: bytes)
     await bot.send_document(uid, BufferedInputFile(data, fn), caption=cap[:1020], reply_markup=approve_kb())
 
 
+WAKE = asyncio.Event()   # /mail_check: look right now
+
+
+def rescan(hours: float = 48) -> None:
+    """Look again at letters of the last N hours (e.g. those that came before the mail was connected)."""
+    from .api import SETTINGS, _settings
+    import json
+    st = _settings()
+    st["gmail_since"] = time.time() - hours * 3600
+    st["gmail_seen"] = []
+    SETTINGS.write_text(json.dumps(st, ensure_ascii=False))
+    WAKE.set()
+
+
 EDITWAIT: dict = {}      # approver -> the mail message whose file waits for his correction text
 
 
@@ -280,6 +307,9 @@ async def mail_loop(bot, dp, recipients):
             seen = set(st.get("gmail_seen") or [])
             letters = await asyncio.to_thread(_fetch_new, float(st.get("gmail_since") or time.time()), seen)
             uid = int(TO) if TO.isdigit() else (recipients() or [None])[0]
+            STATUS["last_check"] = datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m %H:%M")
+            STATUS["to"] = uid
+            STATUS["last_error"] = None
             import hashlib
             hashes = list(st.get("gmail_hashes") or [])
             for key, sender, subject, files, note in letters:
@@ -291,13 +321,22 @@ async def mail_loop(bot, dp, recipients):
                 for fn, data in files:
                     h = hashlib.sha1(data).hexdigest()[:16]
                     if h in hashes:
+                        _log(sender, subject, f"«{fn}» — такой же файл уже приходил, повтор пропущен")
                         continue                      # the very same file came again (another letter / re-send)
                     hashes.append(h)
                     if uid and APPROVE:
                         try:
                             await _offer(bot, uid, sender, subject, fn, data)
+                            _log(sender, subject, f"«{fn}» — отправлено на одобрение")
                         except Exception as e:
                             print(f"[lumen] mail offer {fn}: {e}", flush=True)
+                            _log(sender, subject, f"«{fn}» — ОШИБКА отправки: {e}")
+                            try:
+                                from aiogram.types import BufferedInputFile
+                                await bot.send_document(uid, BufferedInputFile(data, fn),
+                                                        caption=f"📧 {sender} · {subject}"[:1000], reply_markup=approve_kb())
+                            except Exception:
+                                pass
                     elif uid and sender.startswith("⚠️"):
                         # unknown sender: show the file, but DON'T let it touch the books
                         try:
@@ -324,6 +363,7 @@ async def mail_loop(bot, dp, recipients):
             told_fail = False
         except imaplib.IMAP4.error as e:
             print(f"[lumen] mail login: {e}", flush=True)
+            STATUS["last_error"] = f"вход: {e}"
             if not told_fail:
                 told_fail = True
                 for u in recipients()[:1]:
@@ -333,4 +373,9 @@ async def mail_loop(bot, dp, recipients):
                         pass
         except Exception as e:
             print(f"[lumen] mail: {e}", flush=True)
-        await asyncio.sleep(EVERY_SEC)
+            STATUS["last_error"] = str(e)[:300]
+        try:
+            await asyncio.wait_for(WAKE.wait(), timeout=EVERY_SEC)
+        except asyncio.TimeoutError:
+            pass
+        WAKE.clear()
