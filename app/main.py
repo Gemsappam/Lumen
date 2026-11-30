@@ -740,7 +740,7 @@ async def lifespan(app):
             print(f"[lumen] backup on shutdown failed: {e}", flush=True)
 
 
-VERSION = "2026-12-01c · почта: карточки всем админам, кто первый нажал — тот решил"
+VERSION = "2026-12-01d · почта: заголовки одним запросом — проверка за секунды"
 
 
 async def _once_recalc_true_rate():

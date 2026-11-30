@@ -62,7 +62,7 @@ SKIP_NAME = re.compile(r"^(image\d*|logo|signature|outlook|banner|icon)[\w-]*\.(
 
 
 LOG: list = []            # last letters and what was done with them — shown by /mail
-STATUS: dict = {"last_check": None, "last_error": None, "to": None}
+STATUS: dict = {"last_check": None, "last_error": None, "to": None, "scanned": 0}
 
 
 def _log(sender, subject, what):
@@ -91,12 +91,37 @@ def _fetch_new(since_ts: float, seen: set) -> list:
         day = (datetime.fromtimestamp(since_ts, timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
         typ, data = M.uid("search", None, f"(SINCE {day})")
         uids = (data[0] or b"").split()[-300:]
+        # ONE request for the headers of all of them (fast), then download only letters that may be ours
+        heads = {}
+        if uids:
+            typ, hd = M.uid("fetch", b",".join(uids), "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID DATE FROM SUBJECT)])")
+            for part in hd or []:
+                if isinstance(part, tuple):
+                    mu = re.search(rb"UID (\d+)", part[0])
+                    if mu:
+                        heads[mu.group(1)] = email.message_from_bytes(part[1])
+        STATUS["scanned"] = len(uids)
         for uid in uids:
-            # headers first (cheap): skip what we already looked at without downloading the whole letter
-            typ, hd = M.uid("fetch", uid, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
-            if typ == "OK" and hd and hd[0] and isinstance(hd[0], tuple):
-                hkey = (email.message_from_bytes(hd[0][1]).get("Message-ID") or f"uid-{uid.decode()}").strip()
+            h = heads.get(uid)
+            if h is not None:
+                hkey = (h.get("Message-ID") or f"uid-{uid.decode()}").strip()
                 if hkey in seen:
+                    continue
+                hsender = parseaddr(h.get("From") or "")[1].lower()
+                hsubj = _dec(h.get("Subject"))
+                try:
+                    hdt = parsedate_to_datetime(h.get("Date"))
+                    hdt = hdt if hdt.tzinfo else hdt.replace(tzinfo=timezone.utc)
+                    if hdt.timestamp() < since_ts:
+                        seen.add(hkey)
+                        continue
+                except Exception:
+                    pass
+                maybe = (hsender == USER.lower() or _known(hsender) or hsender in FORWARDERS
+                         or KEYWORDS.search(hsubj) or re.match(r"\s*(fwd?|пересл)", hsubj, re.I))
+                if not maybe:
+                    seen.add(hkey)
+                    _log(hsender, hsubj, "не из списка и без ключевых слов в теме — пропущено")
                     continue
             typ, msgd = M.uid("fetch", uid, "(BODY.PEEK[])")
             if typ != "OK" or not msgd or not msgd[0] or not isinstance(msgd[0], tuple):

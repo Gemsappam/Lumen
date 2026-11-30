@@ -2769,7 +2769,8 @@ async def mail_cmd(m: Message):
     mode = "с кнопками «Газуем / Поправить / Мусор»" if mailin.APPROVE else "сразу в учёт (без кнопок)"
     lines = [f"📧 {mailin.USER}: вход {r}",
              f"Файлы получает: {who} · {mode}",
-             f"Последняя проверка: {mailin.STATUS.get('last_check') or 'ещё не было'}"
+             f"Последняя проверка: {mailin.STATUS.get('last_check') or 'ещё идёт / не было'}"
+             + (f" · писем за период: {mailin.STATUS['scanned']}" if mailin.STATUS.get("scanned") else "")
              + (f"\n⚠️ Ошибка: {mailin.STATUS['last_error']}" if mailin.STATUS.get("last_error") else "")]
     if mailin.LOG:
         lines.append("\nПоследние письма:")
