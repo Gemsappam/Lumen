@@ -90,10 +90,16 @@ def _fetch_new(since_ts: float, seen: set) -> list:
         M.select("INBOX", readonly=True)            # never marks anything read / moves anything
         day = (datetime.fromtimestamp(since_ts, timezone.utc) - timedelta(days=1)).strftime("%d-%b-%Y")
         typ, data = M.uid("search", None, f"(SINCE {day})")
-        uids = (data[0] or b"").split()[-60:]
+        uids = (data[0] or b"").split()[-300:]
         for uid in uids:
-            typ, msgd = M.uid("fetch", uid, "(RFC822)")
-            if typ != "OK" or not msgd or not msgd[0]:
+            # headers first (cheap): skip what we already looked at without downloading the whole letter
+            typ, hd = M.uid("fetch", uid, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+            if typ == "OK" and hd and hd[0] and isinstance(hd[0], tuple):
+                hkey = (email.message_from_bytes(hd[0][1]).get("Message-ID") or f"uid-{uid.decode()}").strip()
+                if hkey in seen:
+                    continue
+            typ, msgd = M.uid("fetch", uid, "(BODY.PEEK[])")
+            if typ != "OK" or not msgd or not msgd[0] or not isinstance(msgd[0], tuple):
                 continue
             msg = email.message_from_bytes(msgd[0][1])
             key = (msg.get("Message-ID") or f"uid-{uid.decode()}").strip()
@@ -112,9 +118,7 @@ def _fetch_new(since_ts: float, seen: set) -> list:
                 continue
             sender = parseaddr(msg.get("From") or "")[1].lower()
             subject = _dec(msg.get("Subject"))
-            if sender == USER.lower():
-                seen.add(key)
-                continue
+            own = sender == USER.lower()        # sent/forwarded from this very mailbox: ours, if it has files
             body = ""
             for part in msg.walk():
                 if part.get_content_type() == "text/plain" and not part.get_filename():
@@ -134,8 +138,12 @@ def _fetch_new(since_ts: float, seen: set) -> list:
                     continue                          # logos / signatures, not documents
                 files.append((fn, data))
             hit = KEYWORDS.search(subject + " " + " ".join(f for f, _ in files))
-            if _known(sender) or any(sender == f for f in FORWARDERS) or inner:
-                who = sender if _known(sender) else (inner[0] if inner else sender)
+            if own and not files:
+                seen.add(key)
+                _log(sender, subject, "своё письмо без файлов — пропущено")
+                continue
+            if own or _known(sender) or any(sender == f for f in FORWARDERS) or inner:
+                who = sender if (own or _known(sender)) else (inner[0] if inner else sender)
                 trust = ""
             elif hit and files:
                 who, trust = sender, "⚠️ новый отправитель · "
@@ -295,6 +303,7 @@ async def mail_loop(bot, dp, recipients):
     if not enabled():
         print("[lumen] mail: off (GMAIL_USER / GMAIL_APP_PASSWORD not set)", flush=True)
         return
+    STATUS["to"] = int(TO) if TO.isdigit() else (recipients() or [None])[0]
     st = _settings()
     if not st.get("gmail_since"):                     # first start: only letters from now on, not the whole inbox
         st["gmail_since"] = time.time() - 3600
