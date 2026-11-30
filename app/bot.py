@@ -2730,18 +2730,22 @@ async def _send_items(items, sender, tg, resend_breakdown=False) -> int:
 @dp.callback_query(F.data.startswith("mail:"), wr)
 async def mail_cb(c: CallbackQuery):
     from . import mailin
+    by = c.from_user.first_name or "админ"
     if c.data == "mail:ok":
         await c.answer("Газуем — разбираю")
         mailin.EDITWAIT.pop(c.from_user.id, None)
+        await mailin.settle(bot, c.message, by, "✅ в учёт")
         await mailin.approved(bot, dp, c)
     elif c.data == "mail:edit":
         mailin.EDITWAIT[c.from_user.id] = c.message
+        await mailin.settle(bot, c.message, by, "✏️ правит")
         await c.answer()
         await c.message.reply("✏️ Напиши одним сообщением, что поправить — например «это инвойс Meral, MAWB 369-11770113» "
                               "или «это корректировка инвойса 033». Разберу файл с твоей правкой. /cancel — передумал.")
     else:
         await c.answer("Ок, мусор")
         mailin.EDITWAIT.pop(c.from_user.id, None)
+        await mailin.settle(bot, c.message, by, "❌ мусор")
         try:
             await c.message.edit_caption(caption=(c.message.caption or "").split("\n\nГазуем?")[0]
                                          + "\n❌ мусор — в учёт не пошло", reply_markup=None)
@@ -2759,8 +2763,9 @@ async def mail_cmd(m: Message):
         r = await asyncio.to_thread(mailin.check_login)
     except Exception as e:
         r = f"НЕ ВХОДИТ: {e}"
-    to = mailin.STATUS.get("to")
-    who = next((u["name"] for u in roles.users() if u["tg_id"] == to), to)
+    to = mailin.STATUS.get("to") or []
+    names = {u["tg_id"]: u["name"] for u in roles.users()}
+    who = ", ".join(str(names.get(x, x)) for x in to) or "никто (нет админов!)"
     mode = "с кнопками «Газуем / Поправить / Мусор»" if mailin.APPROVE else "сразу в учёт (без кнопок)"
     lines = [f"📧 {mailin.USER}: вход {r}",
              f"Файлы получает: {who} · {mode}",

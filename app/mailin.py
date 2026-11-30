@@ -10,7 +10,7 @@ Bothost variables:
   GMAIL_USER          the address, e.g. lumen.invoices@gmail.com
   GMAIL_APP_PASSWORD  16-letter app password (Google account → Security → App passwords)
   GMAIL_IMAP_HOST     optional: if the mailbox is not Gmail (default imap.gmail.com)
-  GMAIL_TO            optional: Telegram id who gets the files (default: the first «sys» user)
+  GMAIL_TO            optional: Telegram ids (comma) who get the files (default: all sys + super admins)
   GMAIL_ONLY_FROM     optional: MORE senders/domains to take, besides the built-in list (KNOWN)
   GMAIL_APPROVE       1 (default) = each file comes with «✅ В учёт / ❌ Мусор», nothing touches the books
                       until approved; 0 = files from the list go straight in
@@ -29,7 +29,7 @@ from email.utils import parseaddr, parsedate_to_datetime
 USER = os.getenv("GMAIL_USER", "").strip()
 HOST = os.getenv("GMAIL_IMAP_HOST", "imap.gmail.com").strip()   # other providers: imap.yandex.com, outlook.office365.com…
 PASS = os.getenv("GMAIL_APP_PASSWORD", "").replace(" ", "").strip()
-TO = os.getenv("GMAIL_TO", "").strip()
+TO = [int(x) for x in re.split(r"[,\s]+", os.getenv("GMAIL_TO", "")) if x.strip().isdigit()]
 ONLY = [x.strip().lower() for x in os.getenv("GMAIL_ONLY_FROM", "").split(",") if x.strip()]
 APPROVE = os.getenv("GMAIL_APPROVE", "1").strip() != "0"   # 1 = every file waits for «✅ В учёт» (first month)
 FORWARDERS = [x.strip().lower() for x in os.getenv("GMAIL_FORWARDERS", "").split(",") if x.strip()]
@@ -255,13 +255,46 @@ async def preview(fn: str, data: bytes, sender: str, subject: str) -> str:
     return s
 
 
-async def _offer(bot, uid: int, sender: str, subject: str, fn: str, data: bytes):
-    """Approval mode: «пришло то-то, я думаю это то-то — газуем?». Nothing is written yet."""
+SIBLINGS: dict = {}      # (chat, msg) -> all copies of the same mail card (one per admin)
+
+
+async def _offer(bot, uids, sender: str, subject: str, fn: str, data: bytes):
+    """Approval mode: «пришло то-то, я думаю это то-то — газуем?» to every admin. Nothing is written yet.
+    Whoever presses first decides; the other copies lose their buttons."""
     from aiogram.types import BufferedInputFile
     guess = await preview(fn, data, sender, subject)
     cap = f"📧 Пришло от {sender}\n«{subject}»"
     cap += (f"\n\nДумаю, это: {guess}" if guess else "") + "\n\nГазуем? Если что-то не так — «✏️ Поправить»."
-    await bot.send_document(uid, BufferedInputFile(data, fn), caption=cap[:1020], reply_markup=approve_kb())
+    sent, file_id = [], None
+    for u in uids:
+        try:
+            doc = file_id or BufferedInputFile(data, fn)
+            m = await bot.send_document(u, doc, caption=cap[:1020], reply_markup=approve_kb())
+            file_id = file_id or (m.document.file_id if m.document else None)
+            sent.append((m.chat.id, m.message_id, m.caption or cap))
+        except Exception as e:
+            print(f"[lumen] mail offer to {u}: {e}", flush=True)
+    if not sent:
+        raise RuntimeError("не удалось отправить ни одному админу")
+    for c, mid, _ in sent:
+        SIBLINGS[(c, mid)] = sent
+    del_keys = list(SIBLINGS)[:-300]
+    for k in del_keys:
+        SIBLINGS.pop(k, None)
+
+
+async def settle(bot, m, by: str, verdict: str):
+    """Strip the buttons from the other admins' copies of this card and say who decided."""
+    for c, mid, cap in SIBLINGS.pop((m.chat.id, m.message_id), []):
+        SIBLINGS.pop((c, mid), None)
+        if (c, mid) == (m.chat.id, m.message_id):
+            continue
+        try:
+            await bot.edit_message_caption(chat_id=c, message_id=mid,
+                                           caption=(cap.split("\n\nГазуем?")[0] + f"\n{verdict} — {by}")[:1020],
+                                           reply_markup=None)
+        except Exception:
+            pass
 
 
 WAKE = asyncio.Event()   # /mail_check: look right now
@@ -303,7 +336,7 @@ async def mail_loop(bot, dp, recipients):
     if not enabled():
         print("[lumen] mail: off (GMAIL_USER / GMAIL_APP_PASSWORD not set)", flush=True)
         return
-    STATUS["to"] = int(TO) if TO.isdigit() else (recipients() or [None])[0]
+    STATUS["to"] = TO or recipients()
     st = _settings()
     if not st.get("gmail_since"):                     # first start: only letters from now on, not the whole inbox
         st["gmail_since"] = time.time() - 3600
@@ -315,18 +348,20 @@ async def mail_loop(bot, dp, recipients):
             st = _settings()
             seen = set(st.get("gmail_seen") or [])
             letters = await asyncio.to_thread(_fetch_new, float(st.get("gmail_since") or time.time()), seen)
-            uid = int(TO) if TO.isdigit() else (recipients() or [None])[0]
+            targets = TO or recipients()
+            uid = targets[0] if targets else None
             STATUS["last_check"] = datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m %H:%M")
-            STATUS["to"] = uid
+            STATUS["to"] = targets
             STATUS["last_error"] = None
             import hashlib
             hashes = list(st.get("gmail_hashes") or [])
             for key, sender, subject, files, note in letters:
-                if note and uid:
-                    try:
-                        await bot.send_message(uid, f"📧 {sender} · {subject}\n{note}")
-                    except Exception:
-                        pass
+                if note:
+                    for u in targets:
+                        try:
+                            await bot.send_message(u, f"📧 {sender} · {subject}\n{note}")
+                        except Exception:
+                            pass
                 for fn, data in files:
                     h = hashlib.sha1(data).hexdigest()[:16]
                     if h in hashes:
@@ -335,7 +370,7 @@ async def mail_loop(bot, dp, recipients):
                     hashes.append(h)
                     if uid and APPROVE:
                         try:
-                            await _offer(bot, uid, sender, subject, fn, data)
+                            await _offer(bot, targets, sender, subject, fn, data)
                             _log(sender, subject, f"«{fn}» — отправлено на одобрение")
                         except Exception as e:
                             print(f"[lumen] mail offer {fn}: {e}", flush=True)
