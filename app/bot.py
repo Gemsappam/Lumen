@@ -20,6 +20,28 @@ from .models import Farm, Line, session
 LAST_DRAFT: dict[int, tuple[list, float]] = {}   # user -> ([draft ids], time)
 bot = Bot(BOT_TOKEN) if BOT_TOKEN else None
 dp = Dispatcher()
+
+# ---- how slow is the bot really: every update over 1.5 s is logged; /slow shows the last ones -------------
+SLOW: list = []
+
+
+@dp.update.outer_middleware()
+async def _timing(handler, event, data):
+    t0 = time.monotonic()
+    try:
+        return await handler(event, data)
+    finally:
+        dt = time.monotonic() - t0
+        if dt > 1.5:
+            what = ""
+            if getattr(event, "callback_query", None):
+                what = "кнопка " + (event.callback_query.data or "")[:30]
+            elif getattr(event, "message", None):
+                m = event.message
+                what = (m.text or m.caption or ("файл" if (m.document or m.photo) else "сообщение"))[:30]
+            SLOW.append((datetime.now().strftime("%d.%m %H:%M:%S"), round(dt, 1), what))
+            del SLOW[:-30]
+            print(f"[lumen] slow update {dt:.1f}s: {what}", flush=True)
 pv = F.chat.type == "private"          # every dp.message handler is private-only; groups -> `grp` router
 from . import roles
 from . import mailin as _mailin
@@ -65,6 +87,7 @@ ADMIN_COMMANDS = [
     ("status", "состояние бота"),
     ("logiztik", "Logiztik: связь / sync / AWB"),
     ("backup", "бэкап в канал сейчас"),
+    ("slow", "что в боте тормозило (последние 30)"),
     ("backup_cleanup", "почистить старые бэкапы"),
     ("users", "пользователи и роли"),
     ("archive", "архив документов"),
@@ -106,6 +129,36 @@ async def on_error(event):
 
 
 TRUCK_TEXT = F.text.func(lambda t: bool(re.search(r"товар\s+забран|едет на склад|время прибытия|прошла границу", t or "", re.I)))
+
+
+PSEDIT: dict = {}        # uid -> (payment card token, card message): waiting for the corrected amount
+
+
+@dp.message(pv, wr, F.text, F.from_user.id.func(lambda i: i in PSEDIT))
+async def payshot_amount_text(m: Message):
+    """«✏️ Сумма» on a payment card: «236.85 231» = USDT and $; one number = the same in both."""
+    from . import payshot
+    tok, card = PSEDIT.pop(m.from_user.id)
+    p = PAYSHOT.get(tok)
+    t = (m.text or "").strip()
+    if not p or t.lower() in ("/cancel", "отмена"):
+        await m.answer("Ок, сумму не меняю." if p else "Карточка устарела — пришли скрин ещё раз.")
+        return
+    nums = [float(x.replace(",", ".")) for x in re.findall(r"\d+(?:[.,]\d+)?", t.replace(" ", " "))]
+    if not nums:
+        PSEDIT[m.from_user.id] = (tok, card)
+        await m.answer("Не вижу числа. Напиши, например: 236.85 231  (USDT и $) или одно число.")
+        return
+    p["usdt"] = nums[0]
+    p["usd"] = nums[1] if len(nums) > 1 else nums[0]
+    p["cands"] = payshot.candidates(p["usd"], p.get("farm"))
+    if p["cands"] and p["cands"][0]["score"] < 50:
+        p["ids"] = p["cands"][0]["ids"]
+    try:
+        await card.edit_text(_payshot_text(p), reply_markup=_payshot_kb(tok, p))
+        await m.answer("✏️ Сумму поправил — карточка выше обновлена.")
+    except Exception:
+        await m.answer(_payshot_text(p), reply_markup=_payshot_kb(tok, p))
 
 
 @dp.message(pv, wr, F.text, F.from_user.id.func(lambda i: i in _mailin.EDITWAIT))
@@ -852,6 +905,10 @@ async def _parse_and_reply_inner(m: Message, data: bytes, mime: str, holder: dic
 
     if out.get("doc_type") == "topup_receipt":
         await note.edit_text(_register_topup(out.get("topup") or {}, m.caption or ""))
+        return
+
+    if out.get("doc_type") == "farm_payment":
+        await _payshot_offer(m.from_user.id, out, note)
         return
 
     if out.get("doc_type") == "kg_breakdown":
@@ -2277,6 +2334,15 @@ async def forwarded_from_channel(m: Message):
                    "Бот должен быть админом канала с правом публиковать и закреплять.")
 
 
+@dp.message(pv, sysf, Command("slow"))
+async def slow_cmd(m: Message):
+    if not SLOW:
+        await m.answer("С последнего перезапуска ничего дольше 1.5 с не было (чтение документов AI сюда тоже попадает).")
+        return
+    await m.answer("🐢 Медленные действия (с последнего перезапуска):\n"
+                   + "\n".join(f"{t} · {d:g} с · {w}" for t, d, w in SLOW[-30:]))
+
+
 @dp.message(pv, sysf, Command("backup"))
 async def manual_backup(m: Message):
     from .backup import BACKUP_CHAT_ID, backup_now
@@ -2572,6 +2638,118 @@ async def _ask_pay_topup(uid: int, kind: str, oid: int, note=None):
         tops = s.exec(select(TopUp).order_by(TopUp.id.desc()).limit(8)).all()
     rows = [[(f"{x.date} · курс {x.rub / x.usd:.2f}", f"pt:{x.id}")] for x in tops]
     await _send(uid, "Из какого пополнения оплачен?", _kb(rows), note)
+
+
+# ---- payments from screenshots (Bybit P2P / bank receipt) -----------------------------------------------
+PAYSHOT: dict = {}       # token -> pending payment card
+
+
+def _payshot_text(p: dict) -> str:
+    from .models import Invoice
+    with session() as s:
+        invs = [s.get(Invoice, i) for i in p.get("ids") or []]
+    what = " + ".join(f"{i.farm} № {i.invoice_no or '—'} (${(i.invoice_total_usd or i.est_usd or 0):g}, MAWB {i.awb or '?'})"
+                      for i in invs if i) or "— не нашёл подходящий инвойс, выбери ниже"
+    usd = p.get("usd")
+    head = (f"💸 Оплата{' · ордер ' + str(p['order_no']) if p.get('order_no') else ''}"
+            f"{' · ' + p['date'] if p.get('date') else ''}\n"
+            f"Ушло {p['usdt']:g} USDT" + (f" → ферме ${usd:g}" if usd else "")
+            + (f" · {p['method']}" if p.get("method") else "")
+            + (f"\nПолучатель: {p['recipient']}" if p.get("recipient") else ""))
+    top = f"пополнение {p['topup_date']} (там свободно ${p['topup_left']:g})" if p.get("topup_id") else "пополнение не выбрано"
+    return f"{head}\n\nДумаю, это: {what}\nС: {top}\n\nЗаписать?"
+
+
+def _payshot_kb(tok: str, p: dict):
+    rows = []
+    if p.get("ids") and p.get("topup_id"):
+        rows.append([("✅ Записать", f"ps:ok:{tok}")])
+    rows.append([("🔁 Другой инвойс", f"ps:inv:{tok}"), ("💰 Другое пополнение", f"ps:top:{tok}")])
+    rows.append([("✏️ Сумма", f"ps:amt:{tok}"), ("❌ Не записывать", f"ps:no:{tok}")])
+    return _kb(rows)
+
+
+async def _payshot_offer(uid: int, out: dict, note):
+    from . import payshot
+    pay = out.get("payment") or {}
+    usdt = pay.get("usdt") or pay.get("usd")
+    if not usdt:
+        await _send(uid, "Вижу скрин оплаты, но не разобрал сумму. Пришли скрин, где видно «Total Quantity … USDT» и «Amount … USD».", None, note)
+        return
+    if payshot.seen(pay.get("order_no")):
+        await _send(uid, f"✅ Ордер {pay.get('order_no')} уже записан раньше — ничего не делаю.", None, note)
+        return
+    usd = pay.get("usd") or usdt
+    farm = payshot._farm_for(pay.get("recipient") or "", out.get("farm") or "")
+    cands = payshot.candidates(usd, farm)
+    when = payshot._d(pay.get("date") or "")
+    t = payshot.pick_topup(usdt, when)
+    tok = f"{uid % 100000}{int(time.time() * 1000) % 10000000}"
+    p = {"usdt": float(usdt), "usd": float(usd), "order_no": pay.get("order_no"), "date": pay.get("date"),
+         "method": pay.get("method"), "recipient": pay.get("recipient"), "farm": farm, "cands": cands,
+         "ids": cands[0]["ids"] if cands and cands[0]["score"] < 50 else [],
+         "topup_id": t["id"] if t else None, "topup_date": t["date"] if t else "", "topup_left": t["left"] if t else 0,
+         "source": "Bybit" if "bybit" in json.dumps(pay, ensure_ascii=False).lower() or pay.get("order_no") else "чек"}
+    PAYSHOT[tok] = p
+    await _send(uid, _payshot_text(p), _payshot_kb(tok, p), note)
+
+
+@dp.callback_query(F.data.startswith("ps:"), wr)
+async def payshot_cb(c: CallbackQuery):
+    from . import payshot
+    parts = c.data.split(":")
+    act, tok = parts[1], parts[2]
+    p = PAYSHOT.get(tok)
+    if not p:
+        await c.answer("Карточка устарела — пришли скрин ещё раз", show_alert=True)
+        return
+    await c.answer()
+    if act == "amt":
+        PSEDIT[c.from_user.id] = (tok, c.message)
+        await c.message.answer(f"Сейчас: ушло {p['usdt']:g} USDT, ферме ${(p.get('usd') or p['usdt']):g}.\n"
+                               "Напиши правильную сумму: два числа — USDT и $ (например «236.85 231»), "
+                               "или одно число, если одинаково. /cancel — не менять.")
+        return
+    if act == "no":
+        PAYSHOT.pop(tok, None)
+        await c.message.edit_text(c.message.text + "\n\n❌ Не записал.")
+        return
+    if act == "inv":
+        rows = [[(x["label"] + f" · ${x['total']:g}", f"ps:ci:{tok}:{n}")] for n, x in enumerate(p["cands"])]
+        rows.append([("📋 Все неоплаченные", f"ps:all:{tok}")])
+        rows.append([("↩️ Назад", f"ps:back:{tok}")])
+        await c.message.edit_text("Какой инвойс оплачен этим платежом?", reply_markup=_kb(rows))
+        return
+    if act == "all":
+        from .models import Invoice
+        with session() as s:
+            invs = sorted([i for i in s.exec(select(Invoice)).all() if not i.topup_id and not i.via_broker],
+                          key=lambda i: abs(float(i.invoice_total_usd or i.est_usd or 0) - (p["usd"] or p["usdt"])))[:12]
+        p["cands"] = [{"ids": [i.id], "farm": i.farm, "label": f"{i.farm} № {i.invoice_no or '—'} · {(i.awb or '?')[-4:]}",
+                       "total": float(i.invoice_total_usd or i.est_usd or 0), "score": 0} for i in invs]
+        rows = [[(x["label"] + f" · ${x['total']:g}", f"ps:ci:{tok}:{n}")] for n, x in enumerate(p["cands"])]
+        rows.append([("↩️ Назад", f"ps:back:{tok}")])
+        await c.message.edit_text("Неоплаченные инвойсы (ближайшие по сумме сверху):", reply_markup=_kb(rows))
+        return
+    if act == "ci":
+        x = p["cands"][int(parts[3])]
+        p["ids"], p["farm"] = x["ids"], x["farm"]
+    if act == "top":
+        rows = [[(f"{t['date']} · свободно ${t['left']:g}", f"ps:ct:{tok}:{t['id']}")] for t in payshot.topup_choices()]
+        rows.append([("↩️ Назад", f"ps:back:{tok}")])
+        await c.message.edit_text("С какого пополнения платили?", reply_markup=_kb(rows))
+        return
+    if act == "ct":
+        tid = int(parts[3])
+        t = next((x for x in payshot.topup_choices() if x["id"] == tid), None)
+        if t:
+            p["topup_id"], p["topup_date"], p["topup_left"] = t["id"], t["date"], t["left"]
+    if act == "ok":
+        txt = await asyncio.to_thread(payshot.book, p, c.from_user.id)
+        PAYSHOT.pop(tok, None)
+        await c.message.edit_text(_payshot_text(p).replace("\n\nЗаписать?", "") + "\n\n✅ Записано.\n" + txt)
+        return
+    await c.message.edit_text(_payshot_text(p), reply_markup=_payshot_kb(tok, p))
 
 
 @dp.callback_query(F.data.startswith("pay:"), wr)
@@ -3056,6 +3234,7 @@ async def cancel_cmd(m: Message):
     PACKPEND.pop(m.from_user.id, None)
     BOXWAIT.pop(m.from_user.id, None)
     mailin.EDITWAIT.pop(m.from_user.id, None)
+    PSEDIT.pop(m.from_user.id, None)
     await m.answer("Ок, сбросил. Документы снова разбираются как обычно.")
 
 

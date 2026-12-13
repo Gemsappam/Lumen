@@ -120,6 +120,10 @@ DOMAIN = """Ты — бухгалтер-логист оптовой компан
 - Скрин покупки валюты («Покупка 1 732,5887 USDT за 152 000,01 RUB», «Запрос на вывод средств, Сумма ...»)
   — это пополнение: doc_type=topup_receipt, заполни topup (rub, usd_bought, usd_withdrawn, order_no = номер заявки).
   Числа в русском формате: пробел — разделитель тысяч, запятая — десятичная.
+- Скрин ОПЛАТЫ ферме: Bybit P2P «Sell USDT/USD» (Order No., Total Quantity … USDT, Amount … USD, Payment Method
+  банк) или чек банковского перевода ферме — doc_type=farm_payment, заполни payment (order_no, date, usdt = сколько
+  USDT ушло, usd = сколько $ получила ферма, method, recipient = владелец счёта/получатель, если виден). farm — если
+  получатель узнаётся среди известных плантаций. Это НЕ пополнение (там мы ПОКУПАЕМ USDT за рубли).
 - Документ, где только вес/коробки по плантациям на один MAWB (манифест, weight list, разбивка) —
   doc_type=kg_breakdown: заполни awb и per_farm_kg, lines оставь пустым.
 - Расходы на московской стороне (таможня, склад, доставка) — leg=msk.
@@ -186,7 +190,7 @@ PARSE_TOOL = {
     "input_schema": {
         "type": "object",
         "properties": {
-            "doc_type": {"type": "string", "enum": ["farm_invoice", "freight_invoice", "kg_breakdown", "topup_receipt", "consolidation", "awb", "other"]},
+            "doc_type": {"type": "string", "enum": ["farm_invoice", "freight_invoice", "kg_breakdown", "topup_receipt", "farm_payment", "consolidation", "awb", "other"]},
             "consolidation": {"type": ["object", "null"], "description": "only for consolidation", "properties": {
                 "awb": {"type": ["string", "null"]},
                 "origin": {"type": ["string", "null"], "description": "airport code: BOG / UIO / NBO"},
@@ -199,6 +203,14 @@ PARSE_TOOL = {
                 "usd_bought": {"type": ["number", "null"], "description": "USDT/USD bought"},
                 "usd_withdrawn": {"type": ["number", "null"], "description": "amount in the withdrawal request, if shown"},
                 "order_no": {"type": ["string", "null"]}}},
+            "payment": {"type": ["object", "null"], "description": "only for farm_payment", "properties": {
+                "order_no": {"type": ["string", "null"], "description": "Bybit Order No. / receipt number"},
+                "date": {"type": ["string", "null"], "description": "DD.MM.YYYY of the payment, if shown"},
+                "usdt": {"type": ["number", "null"], "description": "USDT that left (Total Quantity)"},
+                "usd": {"type": ["number", "null"], "description": "USD the farm received (Amount)"},
+                "method": {"type": ["string", "null"], "description": "payment method / bank"},
+                "recipient": {"type": ["string", "null"], "description": "account holder / beneficiary name, if shown"},
+                "invoice_hint": {"type": ["string", "null"], "description": "invoice number mentioned, if any"}}},
             "farm": {"type": ["string", "null"], "description": "canonical farm name from the known list if it matches"},
             "country": {"type": ["string", "null"], "enum": ["Кения", "Эквадор", "Колумбия", None]},
             "invoice_no": {"type": ["string", "null"]},

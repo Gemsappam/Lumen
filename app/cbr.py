@@ -34,8 +34,14 @@ def parse_json(text: str) -> float | None:
         return None
 
 
+_FAIL_UNTIL = 0.0      # cbr.ru often refuses foreign servers: after a failure don't retry for 30 min
+
+
 def usd_today() -> tuple[float | None, str]:
-    """(rate, source note). None if both sources are down and nothing cached for today."""
+    """(rate, source note). None if both sources are down and nothing cached for today.
+    Network is tried at most once per 30 min after a failure — it used to block every «В пути» for up to 12 s."""
+    global _FAIL_UNTIL
+    import time as _t
     today = _msk_today()
     try:
         cache = json.loads(CACHE.read_text())
@@ -43,10 +49,13 @@ def usd_today() -> tuple[float | None, str]:
         cache = {}
     if cache.get("date") == today and cache.get("usd"):
         return cache["usd"], f"ЦБ на {today}"
+    if _t.time() < _FAIL_UNTIL:
+        return (cache["usd"], f"ЦБ на {cache.get('date')} (сайт ЦБ сейчас недоступен)") if cache.get("usd") \
+            else (None, "сайт ЦБ недоступен")
     for url in URLS:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 lumen-uchet"})
-            with urllib.request.urlopen(req, timeout=6) as r:
+            with urllib.request.urlopen(req, timeout=4) as r:
                 raw = r.read()
             text = raw.decode("windows-1251" if url.endswith(".asp") else "utf-8", errors="replace")
             rate = parse_xml(text) if url.endswith(".asp") else parse_json(text)
@@ -55,6 +64,7 @@ def usd_today() -> tuple[float | None, str]:
                 return rate, f"ЦБ на {today}"
         except Exception as e:
             print(f"[lumen] cbr {url}: {e}", flush=True)
+    _FAIL_UNTIL = _t.time() + 1800
     if cache.get("usd"):
         return cache["usd"], f"ЦБ на {cache.get('date')} (сайт ЦБ сейчас недоступен)"
     return None, "сайт ЦБ недоступен"

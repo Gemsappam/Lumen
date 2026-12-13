@@ -367,8 +367,43 @@ def drop_standing_locks():
         s.commit()
 
 
+def arrivals_by_floratrack():
+    """A Floratrack truck bill means the goods reached Moscow. These MAWBs never got an «arrived» status from the TK
+    chat, so they could never leave «В пути»: mark them arrived at the truck date (no client notices, counted as
+    picked up)."""
+    from datetime import datetime
+    from .models import Invoice, Logistics, session
+    from .api import norm_awb, _settings, SETTINGS
+    keys = {norm_awb(a): d for a, _sh, _u, _r, _k, d in FT_ROWS} | {norm_awb("176-64275665"): "13.11.2026"}
+    picked = dict(_settings().get("picked") or {})
+    with session() as s:
+        for i in s.exec(select(Invoice)).all():
+            k = norm_awb(i.awb) if (i.awb or "").strip() else None
+            if k not in keys or i.arrived_at:
+                continue
+            d = datetime.strptime(keys[k], "%d.%m.%Y")
+            i.arrived_at = d.strftime("%Y-%m-%d 12:00") + " (Floratrack, по счёту)"
+            i.client_done = True
+            s.add(i)
+            picked.setdefault(k, "до учёта")
+        s.commit()
+    SETTINGS.write_text(json.dumps({**_settings(), "picked": picked}, ensure_ascii=False))
+
+
+def drop_fake_broker_farm():
+    """«Брокер (Plazoleta)» is a ledger label that once became a farm with a +$231.36 opening; it has no invoices and the
+    real broker balance already equals BiFlorica's, so it only shows a phantom advance."""
+    from .models import Invoice, Farm, session
+    with session() as s:
+        used = {i.farm for i in s.exec(select(Invoice)).all()}
+        for f in s.exec(select(Farm)).all():
+            if (f.name or "").startswith("Брокер (") and f.name not in used and not (f.account or "").strip():
+                s.delete(f)
+        s.commit()
+
+
 def run():
-    for f in (add_expolanka, pay_expolanka, kikwetu_credit_524, add_rosas_10309, nikita_6491_credit, pay_farms, broker_deposits, broker_refund_oct, drop_standing_locks, floratrack_rows, broker_buys_0812):
+    for f in (add_expolanka, pay_expolanka, kikwetu_credit_524, add_rosas_10309, nikita_6491_credit, pay_farms, broker_deposits, broker_refund_oct, drop_standing_locks, floratrack_rows, broker_buys_0812, arrivals_by_floratrack, drop_fake_broker_farm):
         try:
             f()
         except Exception as e:

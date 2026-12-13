@@ -104,18 +104,18 @@ async def backup_now(bot, reason: str = "auto", force: bool = False):
     """Posts a backup ONLY if something really changed since the last one (manual /backup: always)."""
     if not (bot and BACKUP_CHAT_ID):
         return False
-    digest = _content_hash()
+    digest = await asyncio.to_thread(_content_hash)
     last = HASH_FILE.read_text().strip() if HASH_FILE.exists() else ""
     if not force and digest == last:
         return False
     if BLOCKED:
         print(f"[lumen] backup REFUSED: {BLOCKED}", flush=True)
         return False
-    data = _make_zip()
+    data = await asyncio.to_thread(_make_zip)
     if len(data) > TG_LIMIT:
         global FIX_BUDGET
         FIX_BUDGET = 0                         # emergency: DB + sheets only
-        data = _make_zip()
+        data = await asyncio.to_thread(_make_zip)
         print(f"[lumen] backup too big, /fix originals dropped -> {len(data) // 1024} KB", flush=True)
     name = f"lumen_{datetime.now():%Y-%m-%d_%H-%M}.zip"
     msg = await bot.send_document(BACKUP_CHAT_ID, BufferedInputFile(data, name),
