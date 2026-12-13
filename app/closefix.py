@@ -45,6 +45,55 @@ FARM_PAID = [
     # Rosas statement 13.12: open only 10306 ($277) + 10309 ($244) = $521 -> 10207 and 10221 are paid (top-up assumed)
     ("Rosas Del Viento", "000010207", "07.11.2026", None, None),
     ("Rosas Del Viento", "000010221", "15.11.2026", None, None),
+    # Nextwave SOA 09.12 + Arman 13.12: #045 = $537 from two top-ups (5731 of 30.11 + 3451 of 03.12), like Expolanka 5343;
+    # split 50/50 (Arman): $268.50 from each. An invoice has one top-up, so the top-up money is Agriflora→30.11 and
+    # Massai→03.12, but the ₽ cost of each farm is blended by its invoice share (FARM_RUB_MIX) so cost per stem stays honest.
+    # #047 = $447 from the 5703 top-up (06.12). #048/#051 open.
+    ("Agriflora", "NW2026#045-IP", "30.11.2026", 268.50, None),
+    ("Massai", "NW2026#045-IP", "03.12.2026", 268.50, None),
+    ("Agriflora", "NW2026#047-IP", "06.12.2026", 141.16, None),
+    ("Massai", "NW2026#047-IP", "06.12.2026", 305.84, None),
+    # Arman 13.12 (Kenya farms are paid exactly up to the last Expolanka-paid MAWB = 5122; 0353/0390 unpaid).
+    # farms «комбинированное пополам» = half from 5731 (30.11) + half from 3451 (03.12) (Arman 13.12). One invoice = one top-up, so the
+    # halves of all combined payments are balanced across the two top-ups ($1 330 each incl. Nextwave #045).
+    ("Zeeflora", "00-20124", "06.12.2026", 884.0, None),                 # 5122: $794 -> $884
+    ("Zeeflora", "00-20022", "30.11.2026", 956.0, None),                 # 5343: $866 -> $956, combined
+    ("Tambuzi", "136801", "06.12.2026", 560.0, None),                    # 5122: $557.70 -> $560
+    ("Tambuzi", "136549", "03.12.2026", 385.0, None),                    # 5343: $383.52 -> $385, combined
+    # Kikwetu: $782 combined -> $765 reached the farm (CB 17905, 30.11). Credit note 524 (07.12) −$765 zeroed
+    # 24423 (claim) -> that money covers 24533 ($540) + $225 of 24610 (statement 07.12: balance $314.45 owed).
+    ("Kikwetu", "24423", "03.12.2026", 676.50, 661.79),
+    ("Kikwetu", "24533", "30.11.2026", 105.50, 103.21),
+    ("Mumiflora T/A Baraka Roses", "2026_56825", "16.11.2026", 287.0, None),   # 5343: $280 -> $287 (top-up 3434)
+    # Nikita (brother 13.12: balance 0, last invoice had a −$53.75 credit note): 6491 net $442.25 paid 16.11 (3434)
+    ("Nikita Flowers", "20260006491", "16.11.2026", 442.25, None),
+    # 6270: $498 on 10.11 «from 1242» — that top-up is already taken by Zeeflora 19693 ($1 035), so the money sits on
+    # 15.11 (free $1 639) but the ₽ are at the 09.11 rate (FARM_RUB_MIX). Arman: the exact top-up doesn't matter here.
+    ("Nikita Flowers", "20260006270", "15.11.2026", 498.0, None),
+    # Floraroma 001112175 ($225, 9016): $227 «from 2000» (07.11, only $55 free) -> money on 15.11, ₽ at the 07.11 rate
+    ("Floraroma", "001112175", "15.11.2026", 227.0, None),
+    ("Ecuaroscanada Farm", "", "16.11.2026", 212.0, None),           # 9214, $210 -> $212 from 3434 (no invoice number)
+    ("Cananvalle", "", "06.12.2026", 134.0, None),                   # 6025, $132 -> $134 from 5702 (no invoice number)
+    # Condor Andino SOA 01.12: PAYMENT 30.11 $945 = 73119 + 73515 + 73971 (FIFO); open 74414, 74780, 75155 ($1 071).
+    # Condor is always paid +$2 per transfer -> $947, split by invoice. 30.11 has room for two; 73971's money sits on
+    # 03.12 with ₽ at the 30.11 rate.
+    ("Кондор (Гортензия)", "73119", "30.11.2026", 294.62, None),
+    ("Кондор (Гортензия)", "73515", "30.11.2026", 294.62, None),
+    ("Кондор (Гортензия)", "73971", "03.12.2026", 357.76, None),
+    # Brother 13.12: La Conejera gives no statement — everything paid except the last (9274, not received); 9230 is the
+    # second-to-last. American: same, only 9274 (031552) unpaid. Known: 08.12 Bybit 307.60 USDT (La Conejera 9230) and
+    # 473.70 USDT (American, 2 invoices -> 9473 + 9230). Others: La Conejera invoice +1%, American $236.85 (as 08.12),
+    # on the first top-up after the invoice date that still has room.
+    ("La Conejera", "58105", "15.11.2026", 254.52, None),
+    ("La Conejera", "FE062298 / FE062297", "16.11.2026", 303.0, None),
+    ("La Conejera", "FE062539", "03.12.2026", 303.0, None),
+    ("La Conejera", "FE062727/FE062728", "03.12.2026", 303.0, None),
+    ("La Conejera", "FE062932 / FE062931", "03.12.2026", 307.60, None),
+    ("American Flowers", "030723", "15.11.2026", 236.85, None),
+    ("American Flowers", "030850", "15.11.2026", 236.85, None),
+    ("American Flowers", "031127", "22.11.2026", 236.85, None),
+    ("American Flowers", "031252", "03.12.2026", 236.85, None),
+    ("American Flowers", "031409", "03.12.2026", 236.85, None),
 ]
 
 
@@ -106,6 +155,16 @@ def pay_expolanka():
         s.commit()
 
 
+# key "farm|number" -> [(top-up date, $ of this invoice paid from it)]: ₽ = Σ $ × that top-up's rate
+FARM_RUB_MIX = {
+    "Agriflora|2026045": [("30.11.2026", 116.14), ("03.12.2026", 116.14)],
+    "Massai|2026045": [("30.11.2026", 152.36), ("03.12.2026", 152.36)],
+    "Nikita Flowers|20260006270": [("09.11.2026", 498.0)],
+    "Floraroma|1112175": [("07.11.2026", 227.0)],
+    "Кондор (Гортензия)|73971": [("30.11.2026", 357.76)],
+}
+
+
 def pay_farms():
     """Mark farm invoices paid from the given top-ups (same as «Оплачен» in the bot). Already paid ones are left alone."""
     import re
@@ -129,7 +188,8 @@ def pay_farms():
             u = usd if usd is not None else round((inv.invoice_total_usd or 0) * (1 + FARM_FEE.get(farm, 0.0)), 2)
             inv.topup_id, inv.usd_paid, inv.paid = t.id, u, True
             inv.farm_usd = farm_usd
-            inv.rub_paid_override = round(u * rate_of(t))
+            mix = FARM_RUB_MIX.get(key)
+            inv.rub_paid_override = round(sum(p * rate_of(tops[dd]) for dd, p in mix)) if mix and all(dd in tops for dd, _ in mix) else round(u * rate_of(t))
             inv.paid_date = d
             inv.note = ((inv.note or "") + f" · оплачен с пополнения {d} (по стейтменту фермы{', +' + format(FARM_FEE.get(farm, 0) * 100, 'g') + '% комиссия' if FARM_FEE.get(farm) else ''}, внесено через чат 13.12)").strip(" ·")
             s.add(inv)
@@ -138,8 +198,177 @@ def pay_farms():
     SETTINGS.write_text(json.dumps({**_settings(), "close_farms_done": sorted(done)}, ensure_ascii=False))
 
 
+def kikwetu_credit_524():
+    """Kikwetu credit note 524 (07.12.2026, −$765) zeroed invoice 24423 (MAWB 5343, claim): its stems at $0."""
+    from .models import Invoice, Line, session
+    from .api import _settings, SETTINGS
+    if _settings().get("fix_kikwetu_cn524"):
+        return
+    with session() as s:
+        inv = next((i for i in s.exec(select(Invoice).where(Invoice.farm == "Kikwetu")).all()
+                    if (i.invoice_no or "").strip() == "24423"), None)
+        if not inv:
+            return
+        for l in s.exec(select(Line).where(Line.invoice_id == inv.id)).all():
+            l.price_usd = 0.0
+            s.add(l)
+        inv.invoice_total_usd = 0.0
+        inv.note = ((inv.note or "") + " · credit note 524 (07.12) −$765: рекламация, поставка обнулена, деньги ушли на 24533/24610").strip(" ·")
+        s.add(inv)
+        s.commit()
+    SETTINGS.write_text(json.dumps({**_settings(), "fix_kikwetu_cn524": True}, ensure_ascii=False))
+
+
+def add_rosas_10309():
+    """Rosas 000010309 (24.11, $244, 3 HB / 850 st) flew on 369-11786025 under the SAME HAWB LA1611061280 as 10306
+    (the 162.3 kg of the breakdown are both). Two invoices of one farm on one MAWB would each take the full kg, so it
+    is merged into 10306 (like /merge): «000010306 + 000010309», $521 = the Rosas statement debt. Unpaid."""
+    from .models import Invoice, Line, session
+    with session() as s:
+        invs = [i for i in s.exec(select(Invoice).where(Invoice.farm == "Rosas Del Viento")).all()]
+        if any("10309" in (i.invoice_no or "") for i in invs):
+            return
+        base = next((i for i in invs if (i.invoice_no or "").endswith("10306") and (i.awb or "").replace("-", "") == "36911786025"), None)
+        if not base:
+            return
+        for name, boxes, stems, price in (("Explorer 70cm", 1, 300, 0.30), ("Candelight 60cm", 1, 250, 0.28),
+                                          ("Frutetto 60cm", 1, 50, 0.28), ("Mandala 60cm", None, 50, 0.28),
+                                          ("Mondial 60cm", None, 100, 0.28), ("Pink Floyd 60cm", None, 100, 0.28)):
+            s.add(Line(invoice_id=base.id, name=name, boxes=boxes, stems=stems, price_usd=price))
+        base.invoice_no = "000010306 + 000010309"
+        base.invoice_total_usd = round((base.invoice_total_usd or 277.0) + 244.0, 2)
+        base.est_usd = base.invoice_total_usd
+        base.note = ((base.note or "") + " · + инвойс 10309 (24.11, $244, 3 HB, 850 ст, тот же HAWB) — объединён, внесено через чат 13.12").strip(" ·")
+        s.add(base)
+        s.commit()
+
+
+def nikita_6491_credit():
+    """Nikita 20260006491 ($496): credit note −$53.75 (claim) -> net $442.25 = the payment of 16.11 (brother 13.12).
+    Which stems were claimed is unknown, so every line price is scaled by 442.25/496."""
+    from .models import Invoice, Line, session
+    from .api import _settings, SETTINGS
+    if _settings().get("fix_nikita_6491_cn"):
+        return
+    with session() as s:
+        inv = next((i for i in s.exec(select(Invoice)).all() if (i.invoice_no or "").strip() == "20260006491"), None)
+        if not inv:
+            return
+        k = 442.25 / 496.0
+        for l in s.exec(select(Line).where(Line.invoice_id == inv.id)).all():
+            l.price_usd = round(l.price_usd * k, 5)
+            s.add(l)
+        inv.invoice_total_usd = 442.25
+        inv.est_usd = 442.25
+        inv.note = ((inv.note or "") + " · credit note −$53.75 (рекламация): $496 → $442.25, цены строк уменьшены пропорционально").strip(" ·")
+        s.add(inv)
+        s.commit()
+    SETTINGS.write_text(json.dumps({**_settings(), "fix_nikita_6491_cn": True}, ensure_ascii=False))
+
+
+# BiFlorica statement 13.12: deposits the bot hasn't seen. The importer would put each on the latest top-up before
+# its date (30.11 / 06.12 have no room left), so they are added here first (same ext_id -> the import skips them)
+# and the ₽ are taken at the rate of the date the money really left.
+BROKER_DEPOSITS = [
+    # ext_id, date, usd credited, usd sent, top-up that holds the money, top-up whose rate gives the ₽
+    ("6623781", "2026-11-25", 291.0, 300.0, "16.11.2026", "22.11.2026"),
+    ("6624981", "2026-11-30", 291.0, 300.0, "03.12.2026", "30.11.2026"),
+    ("6647756", "2026-12-07", 242.5, 250.0, "16.11.2026", "06.12.2026"),
+]
+
+
+def broker_deposits():
+    from .models import BrokerDeposit, TopUp, session
+    from .api import rate_of
+    with session() as s:
+        seen = {d.ext_id for d in s.exec(select(BrokerDeposit)).all()}
+        tops = {t.date: t for t in s.exec(select(TopUp)).all()}
+        for ext, d, cred, sent, hold, rate_d in BROKER_DEPOSITS:
+            if ext in seen or hold not in tops or rate_d not in tops:
+                continue
+            s.add(BrokerDeposit(ext_id=ext, date=d, usd_credited=cred, usd_sent=sent, topup_id=tops[hold].id,
+                                rub=round(sent * rate_of(tops[rate_d]))))
+        s.commit()
+
+
+def broker_refund_oct():
+    """BiFlorica: our purchases 10.10–30.10 add up to −125.71 at 30.10, the statement 13.12 opens at −9.294 — they
+    gave back one Plazoleta buy ($108.80 + 7 % = $116.416) in that window (no statement for it). Applied once to the
+    broker opening so the bot's broker balance equals BiFlorica's (+22.45 after the 08.12 buys)."""
+    from .api import _settings, SETTINGS
+    st = _settings()
+    if st.get("fix_broker_refund_oct"):
+        return
+    bo = dict(st.get("broker_opening") or {"usd": 0, "rate": None})
+    bo["usd"] = round((bo.get("usd") or 0) + 116.416, 3)
+    SETTINGS.write_text(json.dumps({**st, "broker_opening": bo, "fix_broker_refund_oct": True}, ensure_ascii=False))
+
+
+# Floratrack report 13.12: the 7 truck lines the bot didn't have (₽ at the rate of the «Баланс» payments, as the importer
+# computes them). Same ext_key as the importer -> forwarding the report later updates them instead of duplicating.
+FT_ROWS = [
+    # awb, sheet, usd, rub, kg, paid date
+    ("369-11787182", "09,12-007", 337.04, 30121.60, 44.0, "09.11.2026"),
+    ("543-18689134", "25,11-820", 1492.47, 132383.49, 207.0, "26.11.2026"),
+    ("074-48015343", "29.11-109", 1875.59, 166314.60, 513.0, "29.11.2026"),
+    ("074-48015122", "30,11-978", 1546.61, 138288.45, 430.0, "30.11.2026"),
+    ("543-18689473", "30,11-978", 1499.68, 134092.06, 208.0, "30.11.2026"),
+    ("369-11786025", "02,12-430", 1823.08, 163009.92, 238.0, "02.12.2026"),
+    ("543-18689230", "08.12-274", 1463.63, 131497.88, 203.0, "08.12.2026"),
+]
+
+
+def floratrack_rows():
+    from .models import Logistics, session
+    with session() as s:
+        have = {l.ext_key for l in s.exec(select(Logistics)).all() if l.ext_key}
+        for awb, sheet, usd, rub, kg, d in FT_ROWS:
+            key = f"ft:{sheet}:{awb[-4:]}"
+            if key in have:
+                continue
+            s.add(Logistics(awb=awb, leg="msk", provider="Floratrack", invoice_no=sheet, usd=usd, rub=rub,
+                            weight_kg=kg, paid=True, topup_id=None, paid_date=d, ext_key=key,
+                            note=f"машина {sheet} — отчёт Floratrack 13.12, внесено через чат"))
+        s.commit()
+
+
+def broker_buys_0812():
+    """BiFlorica 13.12: the two 08.12 purchases (same ext_id as the importer -> no duplicate if the file is sent too)."""
+    from .models import Invoice, Line, session
+    rows = [("Tessa", "Эквадор", "000192#90882727", "369-11788372", 21.8, 400, 0.32, 128.0, "2239993"),
+            ("Plazoleta", "Колумбия", "000222#185465", "074-48628543", 21.0, 320, 0.34, 108.8, "2239995")]
+    with session() as s:
+        seen = {i.ext_id for i in s.exec(select(Invoice)).all() if i.ext_id}
+        for farm, country, no, awb, kg, stems, price, total, ext in rows:
+            if ext in seen:
+                continue
+            inv = Invoice(topup_id=0, farm=farm, country=country, client_code="LUMEN", invoice_no=no,
+                          invoice_date="08.12.2026", awb=awb, weight_kg=kg, usd_paid=0, paid=True, paid_date="08.12.2026",
+                          invoice_total_usd=total, via_broker=True, ext_id=ext, alloc_mode="value",
+                          note="из выписки брокера BiFlorica 13.12 (внесено через чат)")
+            s.add(inv); s.flush()
+            s.add(Line(invoice_id=inv.id, name="Альстромерия MixAlstromeria 70см", boxes=2, stems=stems, price_usd=price))
+        s.commit()
+
+
+def drop_standing_locks():
+    """A BiFlorica «Блокировка средств для совершения стендинг ордера» row was once read as a purchase from a new
+    farm of that name: remove those invoices and the fake farm (the parser now skips such rows)."""
+    from .models import Invoice, Line, Farm, session
+    with session() as s:
+        bad = [i for i in s.exec(select(Invoice)).all() if (i.farm or "").lower().startswith("блокировка")]
+        for i in bad:
+            for l in s.exec(select(Line).where(Line.invoice_id == i.id)).all():
+                s.delete(l)
+            s.delete(i)
+        for f in s.exec(select(Farm)).all():
+            if (f.name or "").lower().startswith("блокировка"):
+                s.delete(f)
+        s.commit()
+
+
 def run():
-    for f in (add_expolanka, pay_expolanka, pay_farms):
+    for f in (add_expolanka, pay_expolanka, kikwetu_credit_524, add_rosas_10309, nikita_6491_credit, pay_farms, broker_deposits, broker_refund_oct, drop_standing_locks, floratrack_rows, broker_buys_0812):
         try:
             f()
         except Exception as e:

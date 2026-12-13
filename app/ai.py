@@ -26,7 +26,10 @@ else:
 
 def model_id(name: str) -> str:
     """claude-opus-5-5 -> anthropic/claude-opus-5.5 on OpenRouter; unchanged for Anthropic direct."""
-    if AI_PROVIDER != "openrouter" or "/" in name:
+    if AI_PROVIDER != "openrouter":                    # direct: «anthropic/claude-opus-5.5» -> «claude-opus-5-5»
+        name = name.split("/", 1)[1] if name.startswith("anthropic/") else name
+        return re.sub(r"-(\d+)\.(\d+)$", r"-\1-\2", name)
+    if "/" in name:
         return name
     name = re.sub(r"-\d{8}$", "", name)                 # drop date suffix (haiku-4-5-20251001)
     name = re.sub(r"-(\d+)-(\d+)$", r"-\1.\2", name)   # 5-5 -> 5.5
@@ -34,7 +37,15 @@ def model_id(name: str) -> str:
 
 
 NO_MONEY = ("💳 На OpenRouter почти кончились деньги — AI не может прочитать документ. "
-            "Пополни баланс: openrouter.ai/settings/credits, потом пришли документ ещё раз.")
+            "Пополни баланс: openrouter.ai/settings/credits, потом пришли документ ещё раз.") if AI_PROVIDER == "openrouter" else \
+           ("💳 На Claude Console кончились кредиты — AI не может прочитать документ. Месячные $100 от Max "
+            "обновятся в новом периоде; или докупи: platform.claude.com → Settings → Billing. Потом пришли документ ещё раз.")
+
+
+def _no_money(e) -> bool:
+    """OpenRouter: HTTP 402. Anthropic direct: 400 «credit balance is too low»."""
+    code = getattr(e, "status_code", None)
+    return code == 402 or (code == 400 and "credit balance" in str(e).lower())
 
 
 async def _call(kw):
@@ -57,7 +68,7 @@ async def _structured(model: str, system: str, content, tool: dict, max_tokens: 
         try:
             msg = await _call(kw)
         except Exception as e:
-            if getattr(e, "status_code", None) != 402:
+            if not _no_money(e):
                 raise
             if "in_flight" in str(e) and attempt == 0:
                 # OpenRouter reserves credit for the max possible answer: low balance -> ask for less, once
@@ -67,7 +78,7 @@ async def _structured(model: str, system: str, content, tool: dict, max_tokens: 
                 try:
                     msg = await _call(kw)
                 except Exception as e2:
-                    if getattr(e2, "status_code", None) == 402:
+                    if _no_money(e2):
                         raise RuntimeError(NO_MONEY) from None
                     raise
             else:

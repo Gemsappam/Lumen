@@ -56,6 +56,8 @@ def parse(data: bytes) -> dict:
             ops.append({"kind": "dep", "ext": ext, "date": date, "usd": num(r, "pay")})
         elif op == "withdraw":
             desc = str(r[c["desc"]] or "")
+            if "блокировк" in desc.lower() or "стендинг" in desc.lower():
+                continue                       # money reserved for a standing order — not a purchase (yet)
             inner = re.search(r'"(.+)"', desc)
             parts = [p.strip() for p in (inner.group(1) if inner else desc).split(" - ")]
             code = parts[0].upper() if parts else ""
