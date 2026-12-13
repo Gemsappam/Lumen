@@ -61,8 +61,13 @@ def delete_trip(tid: int) -> bool:
     return len(keep) != len(old)
 
 
+OFF = True   # 13.12.2026: delivery ТК -> Бауманская is no longer counted by us — the operator does it
+
+
 def per_stem(invs, lines) -> dict:
     """{MAWB key: ₽ per stem} — trip ₽ ÷ all stems of all invoices on the trip's MAWBs."""
+    if OFF:
+        return {}
     from .calc import norm_awb
     stems_inv = {}
     for l in lines:
@@ -89,6 +94,8 @@ def _picked_dt(v):
 
 def status(key: str) -> str:
     """full — trip entered (0 ₽ counts); missing — picked up, no trip; not_picked — still at the ТК / on the way."""
+    if OFF:
+        return "full"
     from .api import _picked
     if trip_of(key):
         return "full"
@@ -100,6 +107,8 @@ def status(key: str) -> str:
 
 
 def label(key: str) -> str:
+    if OFF:
+        return f"доставку до склада {WAREHOUSE} считает оператор"
     s = status(key)
     if s == "full":
         t = trip_of(key)
@@ -113,6 +122,8 @@ def label(key: str) -> str:
 
 
 def pending(days: int = 45) -> dict:
+    if OFF:
+        return {"missing": [], "at_tk": []}
     """missing: picked up (after the feature went live) and no trip yet; at_tk: arrived, still at the ТК warehouse.
     Both are offered as «same truck» choices."""
     from .api import _picked, awaiting_pickup

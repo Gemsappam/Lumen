@@ -152,6 +152,56 @@ def build_xlsx(inv, lines) -> bytes:
     return buf.getvalue()
 
 
+def inv_boxes(s, inv) -> int:
+    """Boxes of an invoice as the packing shows them: the farm's box detail, else the lines."""
+    if inv.boxes_json:
+        try:
+            return sum(int(b.get("qty") or 1) for b in json.loads(inv.boxes_json))
+        except Exception:
+            pass
+    return int(sum((l.boxes or 0) for l in s.exec(select(Line).where(Line.invoice_id == inv.id)).all()) or 0)
+
+
+def _sync_detail(ws, inv_ids: list[int]):
+    """«Детализация» (AWB | Ферма | Коробки | … | Общее) follows the corrected packing lists: a farm whose packing was
+    fixed gets its box count from the packing, and «Общее» is recounted. Rows of farms not in this file stay."""
+    from .api import _farm_keys, _close_name
+    rows = list(ws.iter_rows())
+    hdr = next((r for r in rows[:5] if any(str(c.value or "").strip().lower() in ("ферма", "farm", "shipper") for c in r)), None)
+    if not hdr:
+        return
+    col = {str(c.value or "").strip().lower(): c.column for c in hdr}
+    fc = col.get("ферма") or col.get("farm") or col.get("shipper")
+    bc = next((col[k] for k in ("коробки", "boxes", "pcs", "packs") if k in col), None)
+    if not fc or not bc:
+        return
+    with session() as s:
+        invs = [s.get(Invoice, i) for i in inv_ids]
+        got = {}
+        for inv in invs:
+            if inv:
+                got.setdefault(inv.id, (inv, inv_boxes(s, inv)))
+        total_row, total = None, 0
+        for r in rows[rows.index(hdr) + 1:]:
+            name = str(ws.cell(r[0].row, fc).value or "").strip()
+            if not name:
+                continue
+            if name.lower() in ("общее", "итого", "total"):
+                total_row = r[0].row
+                continue
+            keys = _farm_keys(s, name)
+            hit = next((b for inv, b in got.values() if b and (_farm_keys(s, inv.farm) & keys or _close_name(name, inv.farm))), None)
+            cell = ws.cell(r[0].row, bc)
+            if hit:
+                cell.value = hit
+            try:
+                total += int(float(cell.value or 0))
+            except (TypeError, ValueError):
+                pass
+        if total_row:
+            ws.cell(total_row, bc).value = total
+
+
 def bundle(inv_ids: list[int], breakdown_bytes: bytes | None = None) -> bytes:
     """ONE file for a MAWB: [Детализация (без ETD/ETA)] + a sheet per farm packing list."""
     from openpyxl import load_workbook
@@ -162,6 +212,11 @@ def bundle(inv_ids: list[int], breakdown_bytes: bytes | None = None) -> bytes:
         wb = Workbook()
         wb.remove(wb.active)
     used = set(wb.sheetnames)
+    if breakdown_bytes:
+        try:
+            _sync_detail(wb.worksheets[0], inv_ids)
+        except Exception as e:
+            print(f"[lumen] детализация: {e}", flush=True)
     with session() as s:
         for iid in inv_ids:
             inv = s.get(Invoice, iid)

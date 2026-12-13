@@ -512,9 +512,89 @@ def set_box_detail(inv_id: int, boxes: list) -> str:
     return out, key
 
 
+def open_invoices_of(farm: str, limit: int = 6) -> list[dict]:
+    """Recent invoices of this farm still on their way (for «к какому инвойсу этот пакинг?»)."""
+    with session() as s:
+        f = resolve_farm(s, farm or "")
+        name = f.name if f else (farm or "")
+        invs = [i for i in s.exec(select(Invoice)).all()
+                if (not name or _farm_keys(s, i.farm) & _farm_keys(s, name)) and not i.arrived_at]
+        invs.sort(key=lambda i: -i.id)
+        return [{"id": i.id, "farm": i.farm, "invoice_no": i.invoice_no or "?", "awb": i.awb or "MAWB ?",
+                 "boxes": bool(i.boxes_json)} for i in invs[:limit]]
+
+
+def same_shipment_twins(inv_id: int) -> list[dict]:
+    """Other invoices of the SAME farm on the SAME MAWB — candidates to merge into one delivery."""
+    with session() as s:
+        me = s.get(Invoice, inv_id)
+        if not me or not (me.awb or "").strip() or me.via_broker:
+            return []
+        k = norm_awb(me.awb)
+        return [{"id": i.id, "invoice_no": i.invoice_no or "?", "total": i.invoice_total_usd}
+                for i in s.exec(select(Invoice)).all()
+                if i.id != me.id and i.farm == me.farm and norm_awb(i.awb or "") == k and not i.via_broker]
+
+
+def merge_invoices(keep_id: int, drop_id: int, uid: int = 0) -> tuple[str, str | None]:
+    """Two invoices of one farm for ONE delivery (La Conejera sends 2 per shipment) -> one invoice:
+    lines, sums, boxes and packing of the second go into the first; the second disappears."""
+    with session() as s:
+        a, b = s.get(Invoice, keep_id), s.get(Invoice, drop_id)
+        if not a or not b:
+            return "Инвойс не найден — может, уже объединён.", None
+        if a.farm != b.farm:
+            return "Разные фермы — объединять нельзя.", None
+        if a.topup_id and b.topup_id and a.topup_id != b.topup_id:
+            return ("Оплачены из РАЗНЫХ пополнений — не объединяю, иначе собьются деньги. "
+                    "Оставь двумя инвойсами (на себестоимость это не влияет)."), None
+        if bool(a.paid) != bool(b.paid):
+            return "Один оплачен, другой нет — сначала отметь оплату второго, потом объедини.", None
+        for l in s.exec(select(Line).where(Line.invoice_id == b.id)).all():
+            l.invoice_id = a.id
+            s.add(l)
+        add = lambda x, y: (x or 0) + (y or 0) if (x is not None or y is not None) else None
+        a.invoice_total_usd = add(a.invoice_total_usd, b.invoice_total_usd)
+        a.usd_paid = add(a.usd_paid, b.usd_paid)
+        a.rub_paid_override = add(a.rub_paid_override, b.rub_paid_override)
+        a.farm_usd = add(a.farm_usd, b.farm_usd)
+        a.est_usd = add(a.est_usd, b.est_usd)
+        a.weight_kg = add(a.weight_kg, b.weight_kg)
+        a.topup_id = a.topup_id or b.topup_id
+        bx = (json.loads(a.boxes_json) if a.boxes_json else []) + (json.loads(b.boxes_json) if b.boxes_json else [])
+        a.boxes_json = json.dumps(bx, ensure_ascii=False) if bx else None
+        pl = (json.loads(a.packing_lines_json) if a.packing_lines_json else []) + \
+             (json.loads(b.packing_lines_json) if b.packing_lines_json else [])
+        a.packing_lines_json = json.dumps(pl, ensure_ascii=False) if pl else None
+        nos = [x for x in (a.invoice_no, b.invoice_no) if x]
+        a.invoice_no = " + ".join(dict.fromkeys(nos))[:120]
+        a.hawb = a.hawb or b.hawb
+        a.note = ((a.note or "") + f" · объединён с № {b.invoice_no or b.id} (одна поставка)").strip(" ·")
+        resend = bool(a.packing_sent or b.packing_sent)
+        a.packing_sent = a.packing_sent or b.packing_sent
+        s.add(a)
+        s.delete(b)
+        from .autolog import note as _note
+        _note(s, a.id, a.farm, a.awb, "merge", f"объединён с № {b.invoice_no or b.id}", "одна поставка")
+        s.commit()
+        key = norm_awb(a.awb) if (a.awb and resend) else None
+        txt = (f"🔗 Объединил: {a.farm} № {a.invoice_no} — теперь один инвойс на "
+               + f"${a.invoice_total_usd or 0:,.2f}".replace(",", " "))
+    st = _settings()
+    for k in ("extra_freight", "split_groups"):
+        m = st.get(k) or {}
+        if str(drop_id) in m:
+            m.pop(str(drop_id))
+            st[k] = m
+    SETTINGS.write_text(json.dumps(st, ensure_ascii=False))
+    from .backup import mark_dirty
+    mark_dirty()
+    return txt, key
+
+
 def find_same_invoice(d: dict):
     """A farm invoice with this farm + number is already booked -> {id, farm, invoice_no, where}."""
-    no = re.sub(r"\D", "", d.get("invoice_no") or "")
+    no = re.sub(r"\D", "", d.get("invoice_no") or "").lstrip("0")
     if not no:
         return None
     with session() as s:
@@ -522,7 +602,7 @@ def find_same_invoice(d: dict):
         farm = f.name if f else (d.get("farm") or "")
         tdate = {t.id: t.date for t in s.exec(select(TopUp)).all()}
         for i in s.exec(select(Invoice)).all():
-            if i.farm == farm and re.sub(r"\D", "", i.invoice_no or "") == no:
+            if i.farm == farm and re.sub(r"\D", "", i.invoice_no or "").lstrip("0") == no:
                 where = f"пополнение {tdate[i.topup_id]}" if i.topup_id in tdate else ("в пути, не оплачен" if not i.via_broker else "брокер")
                 return {"id": i.id, "farm": i.farm, "invoice_no": i.invoice_no, "where": where}
     return None
@@ -1471,6 +1551,42 @@ def set_marking(body: MarkingIn, uid: int = Depends(writer)):
     from .backup import mark_dirty
     mark_dirty()
     return {"marking": m}
+
+
+# ---------- Expolanka: every Kenya flight must have its air-freight invoice ----------
+def missing_expolanka(min_days: int = 3) -> list[dict]:
+    """Kenya MAWBs (from 01.10.2026) that have farm invoices but no Expolanka air-freight bill yet."""
+    from collections import defaultdict
+    from datetime import datetime
+    have = set()
+    by = defaultdict(list)
+    with session() as s:
+        for lg in s.exec(select(Logistics)).all():
+            if lg.awb and (lg.leg == "air" or "expolanka" in (lg.provider or "").lower()):
+                have.add(norm_awb(lg.awb))
+        for i in s.exec(select(Invoice)).all():
+            if i.country == "Кения" and (i.awb or "").strip():
+                by[norm_awb(i.awb)].append(i)
+    out, today = [], datetime.now()
+    for k, invs in by.items():
+        if k in have:
+            continue
+        ds = []
+        for i in invs:
+            for fmt in ("%d.%m.%Y", "%Y-%m-%d"):
+                try:
+                    ds.append(datetime.strptime((i.invoice_date or "")[:10], fmt))
+                    break
+                except ValueError:
+                    pass
+        d = max(ds) if ds else None
+        if d and d < datetime(2026, 10, 1):
+            continue
+        if d and (today - d).days < min_days:
+            continue
+        out.append({"awb": invs[0].awb, "date": d.strftime("%d.%m") if d else "?",
+                    "farms": sorted({i.farm for i in invs}), "days": (today - d).days if d else None})
+    return sorted(out, key=lambda x: -(x["days"] or 0))
 
 
 # ---------- settlements with farms (advances / debts) ----------
@@ -2779,6 +2895,8 @@ def post_lastmile(body: LastMileIn, uid: int = Depends(writer)):
         raise HTTPException(400, "Выбери хотя бы один MAWB")
     if body.rub is None or body.rub < 0:
         raise HTTPException(400, "Сумма в ₽ — 0 или больше")
+    if body.rub > 100_000:
+        raise HTTPException(400, "Больше 100 000 ₽ за одну машину — похоже на опечатку (номер MAWB?). Проверь сумму.")
     for k in body.keys:
         if norm_awb(k) not in _picked():
             mark_picked(k)
@@ -2795,6 +2913,9 @@ def del_lastmile(tid: int, uid: int = Depends(writer)):
 
 
 async def _lastmile_nag(uid: int, topup_ids: list):
+    from .lastmile import OFF
+    if OFF:
+        return
     """After an export: MAWBs in those top-ups that were picked up but have no last-mile ₽ -> ask right away."""
     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
     from .lastmile import status, WAREHOUSE

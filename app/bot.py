@@ -37,6 +37,10 @@ COMMANDS = [
     ("start", "открыть учёт"),
     ("help", "справка: /help + вопрос — бот ответит сам"),
     ("blockers", "что мешает пакингам уйти в чаты"),
+    ("merge", "объединить 2 инвойса одной поставки"),
+    ("expolanka", "по каким рейсам нет инвойса Expolanka"),
+    ("mail_trash", "почта: вернуть файлы из «Мусора»"),
+    ("mail_find", "найти письмо в почте: /mail_find 10309"),
     ("mail", "почта: что пришло и почему"),
     ("mail_rescan", "перечитать почту за 48 часов"),
     ("missing", "где инвойсы — фермы из листов без инвойса"),
@@ -106,7 +110,7 @@ TRUCK_TEXT = F.text.func(lambda t: bool(re.search(r"товар\s+забран|е
 
 @dp.message(pv, wr, F.text, F.from_user.id.func(lambda i: i in _mailin.EDITWAIT))
 async def mail_edit_text(m: Message):
-    """Text after «✏️ Поправить» on a mail file = the instruction for reading that file."""
+    """Text after «✏️ Править» on a mail file = the instruction for reading that file."""
     from . import mailin
     src = mailin.EDITWAIT.pop(m.from_user.id, None)
     if (m.text or "").strip().lower() in ("/cancel", "отмена"):
@@ -740,6 +744,26 @@ async def smart_credit(c: CallbackQuery):
 STMTWAIT: dict = {}   # user -> farm: the next document is that farm's statement of account
 
 
+STMT_TTL = 15 * 60       # «кину стейтмент» waits 15 minutes, then documents are documents again
+
+
+def _stmt_waiting(uid: int) -> bool:
+    v = STMTWAIT.get(uid)
+    if v is None:
+        return False
+    if isinstance(v, tuple) and time.time() - v[1] > STMT_TTL:
+        STMTWAIT.pop(uid, None)
+        return False
+    return True
+
+
+@dp.callback_query(F.data.startswith("stw:"), wr)
+async def stmt_wait_btn(c: CallbackQuery):
+    STMTWAIT[c.from_user.id] = (c.data[4:], time.time())
+    await c.answer()
+    await c.message.answer("📄 Жду стейтмент — кинь следующим сообщением (15 минут). Передумал — /cancel.")
+
+
 def _looks_like_statement(data: bytes, mime: str) -> bool:
     if not mime.startswith("text/"):
         return False
@@ -750,6 +774,7 @@ def _looks_like_statement(data: bytes, mime: str) -> bool:
 async def _statement(m: Message, data: bytes, mime: str, holder: dict):
     from . import statement
     farm = STMTWAIT.pop(m.from_user.id, "")
+    farm = farm[0] if isinstance(farm, tuple) else farm
     note = await m.answer("📄 Читаю стейтмент фермы…")
     holder["note"] = note
     _record(m, kind="farm_statement")
@@ -759,7 +784,9 @@ async def _statement(m: Message, data: bytes, mime: str, holder: dict):
 
 
 async def _parse_and_reply_inner(m: Message, data: bytes, mime: str, holder: dict):
-    if m.from_user.id in STMTWAIT or _looks_like_statement(data, mime):
+    cap = (m.caption or "").lower()
+    if _stmt_waiting(m.from_user.id) or _looks_like_statement(data, mime) or \
+            re.search(r"стейтмент|statement|\bsoa\b|сверк", cap):
         await _statement(m, data, mime, holder)
         return
     if m.from_user.id in BOXWAIT:
@@ -845,9 +872,106 @@ async def _parse_and_reply_inner(m: Message, data: bytes, mime: str, holder: dic
     await _route_invoice(m.from_user.id, out, m.caption or "", note, warn)
 
 
+PACKPEND: dict = {}      # user -> parsed box detail waiting for «к какому инвойсу?»
+
+
+def _is_packing_only(out: dict, subs: list) -> bool:
+    """No money in it (no prices, no total), but boxes / stems -> it's the farm's packing list, not an invoice."""
+    if out.get("invoice_total_usd"):
+        return False
+    lines = [l for d in subs for l in d.get("lines") or []]
+    if any((l.get("price_usd") or 0) > 0 for l in lines):
+        return False
+    return bool(out.get("boxes_detail")) or any((l.get("stems") or 0) > 0 for l in lines)
+
+
+async def _maybe_packing(uid: int, out: dict, subs: list, note, pre: str = "") -> bool:
+    from .api import open_invoices_of, _boxes_from_raw
+    if not _is_packing_only(out, subs):
+        return False
+    boxes = out.get("boxes_detail") or _boxes_from_raw(out.get("lines") or [])
+    farm = out.get("farm") or (subs[0].get("farm") if subs else "") or ""
+    cands = open_invoices_of(farm)
+    if not boxes or not cands:
+        return False
+    PACKPEND[uid] = boxes
+    n = sum(int(b.get("qty") or 1) for b in boxes)
+    rows = [[(f"{c['farm']} № {c['invoice_no']} · {c['awb']}" + (" · пакинг уже есть" if c["boxes"] else ""),
+              f"pkx:{c['id']}")] for c in cands]
+    rows.append([("Это не пакинг — разобрать как инвойс", "pkx:no")])
+    await _send(uid, pre + f"📦 Похоже, это ПАКИНГ-ЛИСТ {farm or 'фермы'} ({n} кор.), без цен.\n"
+                     "К какому инвойсу его приложить?", _kb(rows), note)
+    return True
+
+
+@dp.callback_query(F.data.startswith("pkx:"), wr)
+async def packing_to_invoice(c: CallbackQuery):
+    from .api import set_box_detail
+    boxes = PACKPEND.pop(c.from_user.id, None)
+    await c.answer()
+    if c.data == "pkx:no" or not boxes:
+        await c.message.edit_text("Ок. Перешли документ ещё раз с подписью «это инвойс» — разберу как инвойс."
+                                  if c.data == "pkx:no" else "Устарело — перешли пакинг ещё раз.")
+        return
+    txt, key = set_box_detail(int(c.data[4:]), boxes)
+    edited = await refresh_shipment(key, "добавлен пакинг-лист фермы") if key else 0
+    await c.message.edit_text(txt + ("\n🔄 Пакинг в чатах обновлён." if edited else ""))
+    await send_packing_lists()
+
+
+async def _ask_merge(uid: int, inv_id: int):
+    """Second invoice of the same farm on the same MAWB -> «одна поставка? объединить?»."""
+    from .api import same_shipment_twins
+    from .models import Invoice
+    tw = same_shipment_twins(inv_id)
+    if not tw:
+        return
+    with session() as s:
+        me = s.get(Invoice, inv_id)
+        head = f"🔗 У {me.farm} на MAWB {me.awb} уже есть инвойс " + ", ".join(f"№ {x['invoice_no']}" for x in tw) + \
+               f".\nНовый № {me.invoice_no or '?'} — это та же поставка (ферма прислала 2 инвойса)?"
+    rows = [[(f"🔗 Да, объединить с № {x['invoice_no']}", f"mg:{x['id']}:{inv_id}")] for x in tw[:3]]
+    rows.append([("Нет, это разные поставки", "mg:no")])
+    await bot.send_message(uid, head, reply_markup=_kb(rows))
+
+
+@dp.callback_query(F.data.startswith("mg:"), wr)
+async def merge_btn(c: CallbackQuery):
+    from .api import merge_invoices
+    await c.answer()
+    if c.data == "mg:no":
+        await c.message.edit_text("Ок, оставил отдельными инвойсами.")
+        return
+    _, keep, drop = c.data.split(":")
+    txt, key = merge_invoices(int(keep), int(drop), c.from_user.id)
+    edited = await refresh_shipment(key, "объединены инвойсы фермы") if key else 0
+    await c.message.edit_text(txt + ("\n🔄 Пакинг в чатах обновлён." if edited else ""))
+
+
+@dp.message(pv, wr, Command("merge"))
+async def merge_cmd(m: Message):
+    """Пары инвойсов одной фермы на одном MAWB — объединить в одну поставку."""
+    from .models import Invoice
+    from .calc import norm_awb
+    grp = {}
+    with session() as s:
+        for i in s.exec(select(Invoice)).all():
+            if (i.awb or "").strip() and not i.arrived_at and not i.via_broker:
+                grp.setdefault((i.farm, norm_awb(i.awb)), []).append(i)
+    pairs = [sorted(v, key=lambda i: i.id) for v in grp.values() if len(v) > 1]
+    if not pairs:
+        await m.answer("🔗 Нет ферм с двумя инвойсами на одном MAWB — объединять нечего.")
+        return
+    rows = [[(f"🔗 {v[0].farm} · {v[0].awb}: № {v[0].invoice_no or '?'} + № {v[1].invoice_no or '?'}",
+              f"mg:{v[0].id}:{v[1].id}")] for v in pairs[:10]]
+    await m.answer("🔗 Одна ферма — два инвойса на одном MAWB. Объединить в одну поставку?", reply_markup=_kb(rows))
+
+
 async def _route_invoice(uid: int, out: dict, caption: str, note, warn: str, pre: str = ""):
     """Parsed farm invoice / freight bill -> broker packing, new farm, correction question or the «оплачен?» flow."""
     subs = split_by_farm(out) if out.get("doc_type") == "farm_invoice" else [out]
+    if out.get("doc_type") == "farm_invoice" and await _maybe_packing(uid, out, subs, note, pre):
+        return
     if out.get("doc_type") == "farm_invoice":
         from .api import attach_broker_packing, is_broker_farm
         broker = [d for d in subs if is_broker_farm(d.get("farm") or "")]
@@ -1274,6 +1398,9 @@ def _lm_text(uid: int) -> str:
 
 
 async def ask_lastmile(uid: int, keys: list, note=None):
+    from .lastmile import OFF
+    if OFF:
+        return
     from .lastmile import pending
     p = pending()
     cands = p["missing"] + [c for c in p["at_tk"] if c["key"] not in {x["key"] for x in p["missing"]}]
@@ -1295,11 +1422,19 @@ async def ask_lastmile(uid: int, keys: list, note=None):
     LMWAIT[uid]["msg"] = await bot.send_message(uid, _lm_text(uid), reply_markup=_lm_kb(uid))
 
 
+LM_MAX_RUB = 100_000      # one truck ТК -> Бауманская never costs more; bigger = a typo (MAWB digits typed as ₽)
+
+
 async def _lm_save(uid: int, rub: float):
     from .api import post_lastmile, LastMileIn
-    w = LMWAIT.pop(uid, None)
+    w = LMWAIT.get(uid)
     if not w or not w["keys"]:
+        LMWAIT.pop(uid, None)
         return "Не выбран ни один MAWB."
+    if rub > LM_MAX_RUB:
+        return (f"⛔️ {rub:,.0f} ₽ — это не похоже на доставку (обычно 3–8 тыс. ₽), скорее номер MAWB. "
+                "Не сохранил. Напиши сумму в рублях ещё раз.").replace(",", " ")
+    LMWAIT.pop(uid, None)
     r = post_lastmile(LastMileIn(keys=w["keys"], rub=rub), uid)
     asyncio.get_event_loop().create_task(autosend_op())
     return "✅ " + r["text"]
@@ -1344,6 +1479,11 @@ async def lm_sum(m: Message):
 
 
 async def lastmile_reminder(uid_only: int | None = None):
+    from .lastmile import OFF
+    if OFF:
+        if uid_only:
+            await bot.send_message(uid_only, "Доставку до Бауманской теперь считает оператор — бот её не спрашивает.")
+        return
     """Picked up, no last-mile ₽ -> ask the money people."""
     from .lastmile import pending, WAREHOUSE
     miss = pending()["missing"]
@@ -1369,6 +1509,31 @@ async def autosend_op():
         await autosend.run(bot, _money_people())
     except Exception as e:
         print("[lumen] autosend:", e, flush=True)
+
+
+async def expolanka_reminder(uid_only: int | None = None):
+    """Every Kenya flight needs its Expolanka air-freight invoice — ask for it every day until it is in."""
+    from .api import missing_expolanka
+    miss = missing_expolanka()
+    if not miss:
+        if uid_only:
+            await bot.send_message(uid_only, "🧾 Expolanka: по всем рейсам из Кении инвойсы за авиафрахт есть.")
+        return
+    txt = ("🧾 НЕТ ИНВОЙСА EXPOLANKA (авиафрахт Кения) — себестоимость по этим рейсам неполная:\n"
+           + "\n".join(f"• MAWB {x['awb']} · инвойсы ферм от {x['date']}" + (f" · {x['days']} дн." if x['days'] else "")
+                       + f" · {', '.join(x['farms'][:4])}{'…' if len(x['farms']) > 4 else ''}" for x in miss)
+           + "\n\nПришли счёт Expolanka (PDF/Excel) сюда или попроси Expolanka прислать на почту — бот возьмёт сам.")
+    for uid in ([uid_only] if uid_only else _money_people()):
+        try:
+            await bot.send_message(uid, txt[:4000])
+        except Exception:
+            pass
+
+
+@dp.message(pv, wr, Command("expolanka"))
+async def expolanka_cmd(m: Message):
+    """По каким рейсам из Кении нет инвойса Expolanka."""
+    await expolanka_reminder(m.from_user.id)
 
 
 async def watch_check(uid_only: int | None = None):
@@ -1772,9 +1937,11 @@ async def _book_unknown(uid: int, note, why: str):
                 s.add(inv)
         s.commit()
     if why == "pay":
-        STMTWAIT[uid] = (docs[0][1].get("farm") or "") if docs else ""
+        fm = (docs[0][1].get("farm") or "") if docs else ""
         await bot.send_message(uid, f"🤷 Оплату {farms} пока не знаем — внёс как «в пути, не оплачен» по сумме инвойса.\n"
-                                    "📄 Загрузи стейтмент фермы (Excel/PDF/фото) следующим сообщением — сверю, какие инвойсы ферма считает оплаченными.")
+                                    "Есть стейтмент фермы? Нажми кнопку и кинь его — сверю, какие инвойсы ферма считает оплаченными. "
+                                    "Следующие инвойсы можно кидать как обычно.",
+                               reply_markup=_kb([[("📄 Сейчас кину стейтмент", f"stw:{fm[:40]}")]]))
     else:
         await bot.send_message(uid, f"🤷 Ок, отдел финансов разберётся, из какого пополнения оплачен {farms}.\n"
                                     "Пока внёс как «в пути» по сумме инвойса.")
@@ -1818,6 +1985,15 @@ async def _book_flow(uid: int, head: str, note):
                 if iid:
                     ask_boxes.append((iid, d.get("farm") or ""))
     await _send(uid, head + "\n\n".join(out), None, note)
+    from .api import find_invoice_id as _fid
+    for _p, d in docs:
+        if d.get("doc_type") == "farm_invoice":
+            try:
+                iid = _fid(d)
+                if iid:
+                    await _ask_merge(uid, iid)
+            except Exception as e:
+                print(f"[lumen] ask merge: {e}", flush=True)
     for iid, farm in ask_boxes:
         await bot.send_message(uid, f"📦 В инвойсе {farm} НЕТ детализации по коробкам (что в какой коробке).\n"
                                     "Помоги складу — скинешь детализацию по коробкам?",
@@ -2762,6 +2938,22 @@ async def _send_items(items, sender, tg, resend_breakdown=False) -> int:
 async def mail_cb(c: CallbackQuery):
     from . import mailin
     by = c.from_user.first_name or "админ"
+    if c.data == "mail:back" or c.data.startswith("mail:rest:"):
+        if c.data.startswith("mail:rest:"):
+            _, _, ch, mid = c.data.split(":")
+            ch, mid = int(ch), int(mid)
+        else:
+            ch, mid = c.message.chat.id, c.message.message_id
+        base = mailin.trash_pop(ch, mid)
+        await c.answer("Вернул")
+        try:
+            await bot.edit_message_caption(chat_id=ch, message_id=mid,
+                                           caption=((base or (c.message.caption or "").split("\n❌")[0])
+                                                    + "\n\nГазуем? Если что-то не так — «✏️ Править».")[:1020],
+                                           reply_markup=mailin.approve_kb())
+        except Exception as e:
+            await c.message.answer(f"Не смог вернуть кнопки: {e}. Перешли этот файл боту — разберу как обычно.")
+        return
     if c.data == "mail:ok":
         await c.answer("Газуем — разбираю")
         mailin.EDITWAIT.pop(c.from_user.id, None)
@@ -2777,9 +2969,10 @@ async def mail_cb(c: CallbackQuery):
         await c.answer("Ок, мусор")
         mailin.EDITWAIT.pop(c.from_user.id, None)
         await mailin.settle(bot, c.message, by, "❌ мусор")
+        base = (c.message.caption or "").split("\n\nГазуем?")[0]
+        mailin.trash_add(c.message.chat.id, c.message.message_id, base)
         try:
-            await c.message.edit_caption(caption=(c.message.caption or "").split("\n\nГазуем?")[0]
-                                         + "\n❌ мусор — в учёт не пошло", reply_markup=None)
+            await c.message.edit_caption(caption=base + "\n❌ мусор — в учёт не пошло", reply_markup=_kb([[("↩️ Вернуть", "mail:back")]]))
         except Exception:
             pass
 
@@ -2797,7 +2990,7 @@ async def mail_cmd(m: Message):
     to = mailin.STATUS.get("to") or []
     names = {u["tg_id"]: u["name"] for u in roles.users()}
     who = ", ".join(str(names.get(x, x)) for x in to) or "никто (нет админов!)"
-    mode = "с кнопками «Газуем / Поправить / Мусор»" if mailin.APPROVE else "сразу в учёт (без кнопок)"
+    mode = "с кнопками «Газуем / Править / Мусор»" if mailin.APPROVE else "сразу в учёт (без кнопок)"
     lines = [f"📧 {mailin.USER}: вход {r}",
              f"Файлы получает: {who} · {mode}",
              f"Последняя проверка: {mailin.STATUS.get('last_check') or 'ещё идёт / не было'}"
@@ -2808,8 +3001,62 @@ async def mail_cmd(m: Message):
         lines += [f"• {d} · {s} · «{sub}» → {w}" for d, s, sub, w in mailin.LOG[-12:]]
     else:
         lines.append("\nС момента запуска подходящих писем не видел.")
-    lines.append("\n/mail_rescan — перечитать письма за 48 ч (если пришли до подключения)")
+    lines.append("\n/mail_rescan — перечитать письма за 48 ч · /mail_rescan 48 all — прислать заново и уже показанные"
+                 "\n/mail_trash — вернуть из «Мусора»")
     await m.answer("\n".join(lines)[:4000])
+
+
+@dp.message(pv, wr, Command("mail_find"))
+async def mail_find_cmd(m: Message):
+    """/mail_find 10309 — найти в почте письмо (по номеру, отправителю, теме) и прислать его файлы с кнопками."""
+    from . import mailin
+    q = (m.text or "").split(maxsplit=1)[1].strip() if len((m.text or "").split()) > 1 else ""
+    if not mailin.enabled():
+        await m.answer("📧 Почта не подключена.")
+        return
+    if not q:
+        await m.answer("Напиши, что искать: /mail_find 10309 · /mail_find rosasdelviento · /mail_find Tambuzi 136549")
+        return
+    await m.answer(f"🔎 Ищу в почте «{q}» за 90 дней…")
+    try:
+        hits = await asyncio.to_thread(mailin.find, q)
+    except Exception as e:
+        await m.answer(f"Не смог поискать: {e}")
+        return
+    if not hits:
+        await m.answer(f"Писем с файлами по «{q}» за 90 дней не нашёл. Попробуй другое слово (имя фермы, номер без нулей).")
+        return
+    n = 0
+    for sender, subj, date, files in hits[:8]:
+        for fn, data in files[:4]:
+            await mailin._offer(bot, [m.from_user.id], sender + f" · {date}", subj, fn, data)
+            n += 1
+    await m.answer(f"🔎 Нашёл {len(hits)} писем, прислал файлов: {n}. Нужный — «✅ Газуем», лишнее — «❌ Мусор».")
+
+
+@dp.message(pv, wr, Command("mail_trash"))
+async def mail_trash_cmd(m: Message):
+    """Файлы из почты, которые отправили в «Мусор», — вернуть кнопки."""
+    from . import mailin
+    items = mailin.trash_list()
+    if not items:
+        await m.answer("🗑 В «Мусоре» пусто.")
+        return
+    rows = [[(f"↩️ {x['caption'].splitlines()[0][2:40] if x['caption'] else x['mid']} · {x['ts']}", f"mail:rest:{x['chat']}:{x['mid']}")]
+            for x in items[-10:][::-1]]
+    await m.answer("🗑 Мусор (последние). Нажми — у карточки снова будут кнопки «Газуем / Править / Мусор»:",
+                   reply_markup=_kb(rows))
+
+
+@dp.message(pv, wr, Command("cancel"))
+async def cancel_cmd(m: Message):
+    """Сбросить ожидание: стейтмент, пакинг, правка письма."""
+    from . import mailin
+    STMTWAIT.pop(m.from_user.id, None)
+    PACKPEND.pop(m.from_user.id, None)
+    BOXWAIT.pop(m.from_user.id, None)
+    mailin.EDITWAIT.pop(m.from_user.id, None)
+    await m.answer("Ок, сбросил. Документы снова разбираются как обычно.")
 
 
 @dp.message(pv, wr, Command("mail_rescan", "mail_check"))
@@ -2821,7 +3068,7 @@ async def mail_rescan_cmd(m: Message):
     if (m.text or "").startswith("/mail_rescan"):
         parts = (m.text or "").split()
         hours = float(parts[1]) if len(parts) > 1 and parts[1].replace(".", "").isdigit() else 48
-        mailin.rescan(hours)
+        mailin.rescan(hours, again="all" in parts)
         await m.answer(f"📧 Перечитываю письма за {hours:g} ч. Через минуту — /mail, там будет видно, что нашёл. "
                        "Повторные файлы, которые уже приходили, второй раз не пришлю.")
     else:
@@ -3489,6 +3736,7 @@ async def scheduler_loop():
                 SETTINGS.write_text(json.dumps({**st, "last_missing": now.strftime("%Y-%m-%d")}))
                 st = _settings()
                 await missing_reminder()
+                await expolanka_reminder()
                 await arrival_check()
                 await pickup_check()
                 await lastmile_reminder()
@@ -3833,7 +4081,7 @@ async def autolog_cmd(m: Message):
 @dp.message(pv, wr, Command("statement"))
 async def statement_cmd(m: Message):
     """Следующий документ — стейтмент фермы (statement of account)."""
-    STMTWAIT[m.from_user.id] = ""
+    STMTWAIT[m.from_user.id] = ("", time.time())
     await m.answer("📄 Жду стейтмент фермы следующим сообщением (Excel, PDF или фото). Сверю, какие инвойсы ферма "
                    "считает оплаченными, и покажу, что у нас не сходится.")
 

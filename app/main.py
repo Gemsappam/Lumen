@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import os
 import sys
 import socket
@@ -410,6 +411,33 @@ def _fix_4956_agri150():
     SETTINGS.write_text(json.dumps({**st, "spread_awbs": sp, "fix_4956_agri150": True}, ensure_ascii=False))
 
 
+def _fix_dec_typos():
+    """Once (11.12.2026): (1) a ТК->Бауманская trip saved as 7 448 015 166 ₽ (MAWB digits typed as the amount) —
+    removed, the bot will ask for that trip's ₽ again; (2) Meral «0.5» on the planned MAWB 176-66011433 duplicates
+    Meral «00.5» on the real flight 369-11770113 — the duplicate goes (if nothing was paid on it)."""
+    from .api import _settings, SETTINGS
+    from .models import Invoice, Line
+    if _settings().get("fix_dec_typos"):
+        return
+    st = _settings()
+    trips = st.get("lastmile_trips") or []
+    st["lastmile_trips"] = [t for t in trips if (t.get("rub") or 0) <= 100_000]
+    with session() as s:
+        invs = s.exec(select(Invoice)).all()
+        for d in invs:
+            if d.farm != "Meral Flowers" or (d.awb or "").replace("-", "") != "17666011433":
+                continue
+            twin = next((i for i in invs if i.id != d.id and i.farm == d.farm and (i.awb or "").replace("-", "") == "36911770113"
+                         and re.sub(r"\D", "", i.invoice_no or "").lstrip("0") == re.sub(r"\D", "", d.invoice_no or "").lstrip("0")), None)
+            if twin and not d.paid and not (d.usd_paid or 0) and not d.packing_sent:
+                for l in s.exec(select(Line).where(Line.invoice_id == d.id)).all():
+                    s.delete(l)
+                s.delete(d)
+        s.commit()
+    SETTINGS.write_text(json.dumps({**_settings(), "lastmile_trips": st["lastmile_trips"], "fix_dec_typos": True},
+                                   ensure_ascii=False))
+
+
 def _clear_discrepancies():
     """«Срочно узнай у кладовщика» is switched off (06.11.2026): forget the pending questions."""
     from .models import Invoice
@@ -591,6 +619,9 @@ def seed():
     _clear_discrepancies()
     _fix_maua_merge()
     _fix_4956_agri150()
+    _fix_dec_typos()
+    from . import closefix
+    closefix.run()
     _fix_swapped_dates()
     _fix_double_broker()
     _merge_broker_dupes()
@@ -740,7 +771,7 @@ async def lifespan(app):
             print(f"[lumen] backup on shutdown failed: {e}", flush=True)
 
 
-VERSION = "2026-12-01e · тот же инвойс ещё раз = «уже в учёте», без корректировки и дублей"
+VERSION = "2026-12-13b · закрытие ноября (Expolanka, оплаты по стейтментам); /mail_find; без доставки до Бауманской"
 
 
 async def _once_recalc_true_rate():

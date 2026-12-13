@@ -62,6 +62,17 @@ def run(save: bool = True) -> list[str]:
     fmt = lambda x: f"{x:,.0f}".replace(",", " ")
     nice = lambda k: f"{k[:3]}-{k[3:]}" if len(k) == 11 and k.isdigit() else k
 
+    # 0) absurd cost per stem — a typo somewhere (₽ amount with MAWB digits, kg instead of $…)
+    for i in invs:
+        for l in by_inv.get(i.id, []):
+            r = res.lines.get(l.id)
+            if r and r.total_rub_stem > 2000:
+                parts = {"цветок": r.price_rub, "авиа": r.air_rub_stem, "ТК МСК": r.msk_rub_stem, "до Бауманской": r.lm_rub_stem}
+                worst = max(parts, key=parts.get)
+                issues.append(f"{i.farm} (MAWB {i.awb}): себестоимость {fmt(r.total_rub_stem)} ₽/ст — нереально; "
+                              f"виновата часть «{worst}» ({fmt(parts[worst])} ₽/ст). Похоже на опечатку в сумме.")
+                break
+
     # 1) over-allocation
     alloc = defaultdict(float)
     for i in invs:

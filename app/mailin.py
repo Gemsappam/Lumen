@@ -194,6 +194,45 @@ def _fetch_new(since_ts: float, seen: set) -> list:
     return out
 
 
+def find(query: str, days: int = 90, limit: int = 15) -> list:
+    """Search the mailbox (Gmail full text: sender, subject, body, attachment names) -> [(sender, subject, date, [(fn, bytes)])]."""
+    out = []
+    M = imaplib.IMAP4_SSL(HOST, 993)
+    try:
+        M.login(USER, PASS)
+        M.select("INBOX", readonly=True)
+        day = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%d-%b-%Y")
+        q = query.replace('"', "")
+        after = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y/%m/%d")
+        typ, data = (None, None)
+        if "gmail" in HOST:
+            try:
+                typ, data = M.uid("search", None, "X-GM-RAW", f'"{q} has:attachment after:{after}"')
+            except Exception:
+                typ = None
+        if typ != "OK":
+            typ, data = M.uid("search", None, f'(SINCE {day} TEXT "{q}")')
+        for uid in (data[0] or b"").split()[-limit:][::-1]:
+            typ, msgd = M.uid("fetch", uid, "(BODY.PEEK[])")
+            if typ != "OK" or not msgd or not isinstance(msgd[0], tuple):
+                continue
+            msg = email.message_from_bytes(msgd[0][1])
+            files = []
+            for part in msg.walk():
+                fn = _dec(part.get_filename() or "")
+                if fn and fn.lower().endswith(OK_EXT) and not SKIP_NAME.match(fn):
+                    files.append((fn, part.get_payload(decode=True) or b""))
+            if files:
+                out.append((parseaddr(msg.get("From") or "")[1].lower(), _dec(msg.get("Subject")),
+                            (msg.get("Date") or "")[:22], files))
+    finally:
+        try:
+            M.logout()
+        except Exception:
+            pass
+    return out
+
+
 def check_login() -> str:
     M = imaplib.IMAP4_SSL(HOST, 993)
     try:
@@ -220,7 +259,7 @@ def approve_kb():
     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="✅ Газуем", callback_data="mail:ok"),
-         InlineKeyboardButton(text="✏️ Поправить", callback_data="mail:edit"),
+         InlineKeyboardButton(text="✏️ Править", callback_data="mail:edit"),
          InlineKeyboardButton(text="❌ Мусор", callback_data="mail:no")]])
 
 
@@ -276,7 +315,8 @@ async def preview(fn: str, data: bytes, sender: str, subject: str) -> str:
     bits.append(f"MAWB {d['mawb']}" if d.get("mawb") else "MAWB не указан")
     s = " · ".join(bits)
     if d.get("summary"):
-        s += f"\n{d['summary']}"
+        sm = str(d["summary"]).strip()
+        s += "\n" + (sm[:140].rsplit(" ", 1)[0] + "…" if len(sm) > 140 else sm)
     return s
 
 
@@ -289,7 +329,7 @@ async def _offer(bot, uids, sender: str, subject: str, fn: str, data: bytes):
     from aiogram.types import BufferedInputFile
     guess = await preview(fn, data, sender, subject)
     cap = f"📧 Пришло от {sender}\n«{subject}»"
-    cap += (f"\n\nДумаю, это: {guess}" if guess else "") + "\n\nГазуем? Если что-то не так — «✏️ Поправить»."
+    cap += (f"\n\nДумаю, это: {guess}" if guess else "") + "\n\nГазуем? Если что-то не так — «✏️ Править»."
     sent, file_id = [], None
     for u in uids:
         try:
@@ -325,22 +365,48 @@ async def settle(bot, m, by: str, verdict: str):
 WAKE = asyncio.Event()   # /mail_check: look right now
 
 
-def rescan(hours: float = 48) -> None:
-    """Look again at letters of the last N hours (e.g. those that came before the mail was connected)."""
+def rescan(hours: float = 48, again: bool = False) -> None:
+    """Look again at letters of the last N hours (e.g. those that came before the mail was connected);
+    again=True also shows files that were already shown once."""
     from .api import SETTINGS, _settings
     import json
     st = _settings()
     st["gmail_since"] = time.time() - hours * 3600
     st["gmail_seen"] = []
+    if again:
+        st["gmail_hashes"] = []
     SETTINGS.write_text(json.dumps(st, ensure_ascii=False))
     WAKE.set()
+
+
+def trash_add(chat: int, mid: int, caption: str):
+    from .api import SETTINGS, _settings
+    import json
+    tr = [x for x in (_settings().get("mail_trash") or []) if not (x["chat"] == chat and x["mid"] == mid)]
+    tr.append({"chat": chat, "mid": mid, "caption": caption[:300],
+               "ts": datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m %H:%M")})
+    SETTINGS.write_text(json.dumps({**_settings(), "mail_trash": tr[-50:]}, ensure_ascii=False))
+
+
+def trash_pop(chat: int, mid: int) -> str:
+    from .api import SETTINGS, _settings
+    import json
+    tr = _settings().get("mail_trash") or []
+    hit = next((x for x in tr if x["chat"] == chat and x["mid"] == mid), None)
+    SETTINGS.write_text(json.dumps({**_settings(), "mail_trash": [x for x in tr if x is not hit]}, ensure_ascii=False))
+    return (hit or {}).get("caption", "")
+
+
+def trash_list() -> list:
+    from .api import _settings
+    return _settings().get("mail_trash") or []
 
 
 EDITWAIT: dict = {}      # approver -> the mail message whose file waits for his correction text
 
 
 async def approved(bot, dp, cb, note: str | None = None, m=None, user=None):
-    """«✅ Газуем» (or the text after «✏️ Поправить»): hand the very file in that message to the normal pipeline,
+    """«✅ Газуем» (or the text after «✏️ Править»): hand the very file in that message to the normal pipeline,
     as if the approver sent it — with his correction as the caption, if any."""
     from aiogram.types import Update
     m = m or cb.message
