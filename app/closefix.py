@@ -402,8 +402,35 @@ def drop_fake_broker_farm():
         s.commit()
 
 
+def fix_swapped_dates():
+    """US-format dates read as DD.MM: «10/11/2026» became 11.10.2026 on November MAWBs (9214, 5166) — the operator
+    file showed October. Kikwetu 24324 is 10/11/26 in its statement, Rosas 10247 is 10/11/2026 on the invoice."""
+    from .models import Invoice, session
+    from .api import norm_awb
+    with session() as s:
+        for i in s.exec(select(Invoice)).all():
+            if i.invoice_date == "11.10.2026" and norm_awb(i.awb or "") in ("36911769214", "07448015166"):
+                i.invoice_date = "10.11.2026"
+                if i.paid_date == "11.10.2026":
+                    i.paid_date = "10.11.2026"
+                s.add(i)
+        s.commit()
+
+
+def meral_kg_0113():
+    """MAWB 0113: Meral Flowers 00.5 is Pinanjota's next invoice (00.2 → 00.5, same seller); the consolidation list has
+    it as «Pinanjota … 50.6 kg», so Meral had no kg and 15 % of the Floratrack bill was never spread."""
+    from .models import Invoice, session
+    with session() as s:
+        for i in s.exec(select(Invoice)).all():
+            if i.farm == "Meral Flowers" and (i.awb or "").replace("-", "") == "36911770113" and not i.weight_kg:
+                i.weight_kg = 50.6
+                s.add(i)
+        s.commit()
+
+
 def run():
-    for f in (add_expolanka, pay_expolanka, kikwetu_credit_524, add_rosas_10309, nikita_6491_credit, pay_farms, broker_deposits, broker_refund_oct, drop_standing_locks, floratrack_rows, broker_buys_0812, arrivals_by_floratrack, drop_fake_broker_farm):
+    for f in (add_expolanka, pay_expolanka, kikwetu_credit_524, add_rosas_10309, nikita_6491_credit, pay_farms, broker_deposits, broker_refund_oct, drop_standing_locks, floratrack_rows, broker_buys_0812, arrivals_by_floratrack, drop_fake_broker_farm, fix_swapped_dates, meral_kg_0113):
         try:
             f()
         except Exception as e:

@@ -771,7 +771,7 @@ async def lifespan(app):
             print(f"[lumen] backup on shutdown failed: {e}", flush=True)
 
 
-VERSION = "2026-12-13o · оплаты по скринам Bybit (+ правка суммы); бот быстрее; подпись файлов оператора без Бауманской"
+VERSION = "2026-12-13p · даты 10.11 на 9214/5166, кг Meral на 0113; оплаты по скринам Bybit; бот быстрее"
 
 
 async def _once_recalc_true_rate():
