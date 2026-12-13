@@ -713,6 +713,7 @@ async def lifespan(app):
     from . import store as _st
     _st.read()
     if _st._BROKEN:                     # settings.json AND .bak unreadable: don't run fixes that would write
+        backup.BLOCKED = "settings.json и .bak не читаются — бэкап не должен унести битый файл как «последний»"
         async def _alarm2():
             await asyncio.sleep(15)
             from .bot import _money_people
@@ -786,7 +787,7 @@ async def lifespan(app):
             print(f"[lumen] backup on shutdown failed: {e}", flush=True)
 
 
-VERSION = "2026-12-13v · надёжность: листы kenya_bd слиянием под замком, ручной пуш пакингов под тем же замком, тревога при битых settings"
+VERSION = "2026-12-13w · надёжность: листы kenya_bd — правка по одному листу на свежих данных (без копий), бэкап блокируется при битых settings"
 
 
 async def _once_recalc_true_rate():

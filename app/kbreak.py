@@ -103,43 +103,37 @@ def clean(data: bytes, names: dict | None = None) -> bytes:
     return buf.getvalue()
 
 
-_BASES: dict = {}        # id(dict returned by _state()) -> the copy it started from (for a 3-way merge on save)
-
-
 def _state() -> dict:
-    import copy
+    """Read-only view of the consolidation sheets. To change them use _put / _patch / _drop (fresh data, under lock)."""
     from .api import _settings
     st = _settings().get("kenya_bd") or {}
-    _BASES[id(st)] = copy.deepcopy(st)
     bad = [k for k, v in st.items() if v.get("packs") == "?"]        # built from kg by an older version: drop
     if bad:
         for k in bad:
             st.pop(k, None)
             (DIR / f"{k}.xlsx").unlink(missing_ok=True)
-        _save_state(st)
-    while len(_BASES) > 64:
-        _BASES.pop(next(iter(_BASES)))
+        _drop(*bad)
     return st
 
 
-def _save_state(st: dict):
-    """Save only what THIS caller changed (per MAWB sheet), merged into the current settings under the lock:
-    reconcile in a thread can no longer write back an old copy over a sheet saved meanwhile.
-    Unknown origin (a dict not from _state()): set/overwrite its keys, never delete others."""
-    base = _BASES.pop(id(st), None)
+def _put(key: str, sheet: dict):
+    """Replace ONE sheet, re-read under the settings lock: other sheets saved meanwhile stay."""
     with _store.edit() as d:
-        cur = d.setdefault("kenya_bd", {})
-        if base is None:
-            for k, v in st.items():
-                cur[k] = v
-        else:
-            for k in set(base) | set(st):
-                if st.get(k) != base.get(k):
-                    if k in st:
-                        cur[k] = st[k]
-                    else:
-                        cur.pop(k, None)
-    _BASES[id(st)] = __import__("copy").deepcopy(st)     # the same dict may be saved again later
+        d.setdefault("kenya_bd", {})[key] = sheet
+
+
+def _patch(key: str, **fields):
+    """Set fields of ONE sheet on the fresh data (no-op if the sheet is gone)."""
+    with _store.edit() as d:
+        sh = d.setdefault("kenya_bd", {}).get(key)
+        if sh is not None:
+            sh.update(fields)
+
+
+def _drop(*keys):
+    with _store.edit() as d:
+        for k in keys:
+            d.setdefault("kenya_bd", {}).pop(k, None)
 
 
 def store(data: bytes, info: dict, awb_key: str, farms: list[dict]):
@@ -197,7 +191,7 @@ def store_rows(awb_key: str, awb_display: str, country: str, farms: list[dict], 
                    "skip": prev.get("skip", []), "awb": awb_display, "country": country, "packs": sum(f["packs"] or 0 for f in farms),
                    "kg": round(sum(f.get("kg") or 0 for f in farms), 1), "farms": farms,
                    "arrive": (f"{(eta + timedelta(days=5)):%d.%m}–{(eta + timedelta(days=7)):%d.%m}" if eta else None)}
-    _save_state(st)
+    _put(awb_key, st[awb_key])
 
 
 # ---- Ecuador / Colombia: «WEIGHT & DIMENSIONS REPORT» (no AWB inside — it comes in the message text) ----
@@ -327,10 +321,7 @@ def is_sent(awb_key: str) -> bool:
 
 
 def mark_sent(awb_key: str, sent=True):
-    st = _state()
-    if awb_key in st:
-        st[awb_key]["sent"] = sent
-        _save_state(st)
+    _patch(awb_key, sent=sent)
 
 
 FLAGS = {"Кения": "🇰🇪", "Эквадор": "🇪🇨", "Колумбия": "🇨🇴", "Нидерланды": "🇳🇱"}
@@ -402,6 +393,7 @@ def reconcile() -> int:
     from .models import AwbWeights, session
     from .api import resolve_farm, assign_awb_by_farms, _apply_farm_kg
     st, changed, fixed = _state(), False, 0
+    renames = []
     with session() as s:
         for k, v in st.items():
             try:
@@ -412,9 +404,14 @@ def reconcile() -> int:
             for f in v.get("farms", []):
                 ff = resolve_farm(s, f["farm"])
                 if ff and ff.name != f["farm"]:
+                    renames.append((k, f["farm"], ff.name))
                     f["farm"], changed = ff.name, True
-    if changed:
-        _save_state(st)
+    if changed:                      # apply the renames to FRESH sheets under the lock — never write back our copy
+        with _store.edit() as d:
+            for k, old, new in renames:
+                for f in (d.get("kenya_bd", {}).get(k) or {}).get("farms", []):
+                    if f.get("farm") == old:
+                        f["farm"] = new
     for k, v in st.items():
         fixed += len(assign_awb_by_farms(v.get("awb") or k, [f["farm"] for f in v.get("farms", [])]))
     fixed += _auto_move()
@@ -481,9 +478,10 @@ def skip_farm(awb_key: str, farm: str):
     if awb_key in st:
         names = [f.get("farm") for f in st[awb_key].get("farms") or [] if f.get("farm")]
         farm = farm if farm in names else next((n for n in names if farm and n.startswith(farm)), farm)   # cut button data
-        if farm not in st[awb_key].setdefault("skip", []):
-            st[awb_key]["skip"].append(farm)
-        _save_state(st)
+        with _store.edit() as d:
+            sk = d.setdefault("kenya_bd", {}).get(awb_key, {}).setdefault("skip", [])
+            if farm not in sk:
+                sk.append(farm)
     return farm
 
 
@@ -494,8 +492,10 @@ def unskip_farm(awb_key: str, farm: str):
     hit = farm if farm in sk else next((f for f in sk if farm and f.startswith(farm)), None)   # button data may be cut
     if not hit:
         return False
-    st[awb_key]["skip"] = [f for f in sk if f != hit]
-    _save_state(st)
+    with _store.edit() as d:
+        sh = d.setdefault("kenya_bd", {}).get(awb_key)
+        if sh is not None:
+            sh["skip"] = [f for f in sh.get("skip") or [] if f != hit]
     return hit                       # the full farm name
 
 

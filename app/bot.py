@@ -3134,8 +3134,7 @@ def _remember_post(awb_key: str):
     from . import kbreak
     st = kbreak._state()
     if awb_key in st and _LAST_POSTED:
-        st[awb_key]["msgs"] = [{"chat_id": c, "message_id": m} for c, m in _LAST_POSTED if m]
-        kbreak._save_state(st)
+        kbreak._patch(awb_key, msgs=[{"chat_id": c, "message_id": m} for c, m in _LAST_POSTED if m])
 
 
 async def refresh_shipment(awb_key: str, note: str) -> int:
@@ -3815,10 +3814,7 @@ async def logiztik_sync(report_to: int | None = None) -> str:
             except ValueError:
                 eta = None
             await _consolidation(_LzMsg(report_to or (_money_people() or [0])[0]), awb, sh["country"], rows, eta)
-            stt = kbreak._state()
-            if key in stt:
-                stt[key]["src"] = "logiztik"
-                kbreak._save_state(stt)
+            kbreak._patch(key, src="logiztik")
             lines.append(f"{awb}: {len(boxes)} кор. — внёс как консолидационный лист")
         seen[key] = len(boxes)
     _store.update({"logiztik_seen": seen})

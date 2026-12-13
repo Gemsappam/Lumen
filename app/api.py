@@ -3310,7 +3310,7 @@ def fill_mawb(out: dict, topup_id: int | None = None):
                                 ff.aliases = ",".join(x for x in [ff.aliases, row["farm"].upper()] if x)
                                 s.add(ff); s.commit()
                         row["farm"] = out["farm"]
-                        kbreak._save_state(kbreak._state() | {k: st})
+                        kbreak._put(k, st)
                     except Exception as e:
                         print(f"[lumen] hawb alias: {e}", flush=True)
                 if norm_awb(out.get("awb") or "") != k:
