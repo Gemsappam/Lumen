@@ -82,7 +82,10 @@ async def run(bot, people: list[int]):
         except Exception as e:
             print("[lumen] autosend", awb, e, flush=True)
             continue
-        cap = (f"📊 Себестоимость по MAWB {awb} сформирована (Floratrack) — файл оператора.\n"
+        from .lastmile import OFF as _LM_OFF
+        cap = (f"✅ Финальная себестоимость по MAWB {awb} (Floratrack) — файл оператора. "
+               f"Доставку до «{WAREHOUSE}» добавляет оператор." if _LM_OFF else
+               f"📊 Себестоимость по MAWB {awb} сформирована (Floratrack) — файл оператора.\n"
                f"Доставка до «{WAREHOUSE}» ещё не внесена — после «Забрал» и суммы за машину придёт финальный файл."
                if stage == "tk" else
                f"✅ Финальная себестоимость по MAWB {awb} — до склада «{WAREHOUSE}», файл оператора.")
