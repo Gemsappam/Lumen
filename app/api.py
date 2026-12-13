@@ -1803,7 +1803,7 @@ def awb_payments_xlsx(awb: str) -> tuple[bytes, str]:
     return buf.getvalue(), f"Оплаты_MAWB_{re.sub(r'[^0-9-]', '', disp)}.xlsx"
 
 
-def awb_operator_xlsx(awb: str) -> tuple[bytes, str, list]:
+def awb_operator_xlsx(awb: str, with_unpaid: bool = False) -> tuple[bytes, str, list]:
     """The operator's usual sheet (nomenclature, ₽ per stem, logistics), only for this MAWB —
     one sheet per top-up that paid for it. Unpaid invoices are listed separately."""
     import tempfile
@@ -1827,11 +1827,17 @@ def awb_operator_xlsx(awb: str) -> tuple[bytes, str, list]:
             pseudo = SimpleNamespace(id=-1, date="Брокер", usd=0, rub=0, sheet_name=None)
             excel.build(path, pseudo, tops, invs, lines, logs, awb_kg=kg, awb_breakdown=bd, operator=True,
                         only_awb=k, broker=True)
-        s.rollback()                                   # build() renames top-up sheets in memory — never save that
         unpaid = sorted({i.farm for i in mine if not i.topup_id and not getattr(i, "via_broker", False)})
+        awb_disp = mine[0].awb
+        if unpaid and with_unpaid:                     # operator needs a price before we pay: ≈ sheet, clearly marked
+            from types import SimpleNamespace
+            pseudo = SimpleNamespace(id=-2, date="≈", usd=0, rub=0, sheet_name=None)
+            excel.build(path, pseudo, tops, invs, lines, logs, awb_kg=kg, awb_breakdown=bd, operator=True,
+                        only_awb=k, unpaid=True)
+        s.rollback()                                   # build() renames top-up sheets in memory — never save that
     if not path.exists():
         raise HTTPException(400, "По этому MAWB ещё ничего не оплачено — листу оператора нечего показать")
-    return path.read_bytes(), f"Учет_MAWB_{re.sub(r'[^0-9-]', '', mine[0].awb)}.xlsx", unpaid
+    return path.read_bytes(), f"Учет_MAWB_{re.sub(r'[^0-9-]', '', awb_disp)}.xlsx", unpaid
 
 
 @router.post("/awb/{awb}/operator_export")

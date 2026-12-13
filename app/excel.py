@@ -82,7 +82,7 @@ def _topups_row(wb, topup):
 
 
 def build(path, topup, topups, invoices, lines, logistics, out_path=None, awb_kg=None, awb_breakdown=None,
-          operator=False, only_awb=None, broker=False):
+          operator=False, only_awb=None, broker=False, unpaid=False):
     """operator=True: version for the 1С operator — plain numbers instead of formulas, no «Пополнения» sheet,
     no ТК share columns."""
     try:
@@ -93,7 +93,8 @@ def build(path, topup, topups, invoices, lines, logistics, out_path=None, awb_kg
 
     res = compute(topup.id, topups, invoices, lines, logistics, awb_kg)
     trow = None if operator else _topups_row(wb, topup)
-    name = (f"Брокер · MAWB {only_awb[-4:]}" if broker else
+    name = (f"≈ Не оплачено · MAWB {only_awb[-4:]}" if unpaid else
+            f"Брокер · MAWB {only_awb[-4:]}" if broker else
             f"Пополнение {topup.date[:5]} · MAWB {only_awb[-4:]}" if only_awb else _sheet_name(wb, topup))
     if name in wb.sheetnames:
         idx = wb.sheetnames.index(name)
@@ -124,10 +125,15 @@ def build(path, topup, topups, invoices, lines, logistics, out_path=None, awb_kg
     ws["B2"].number_format = "0.0000"
     if broker:
         ws["A2"], ws["B2"] = "Оплата", "с баланса брокера — пополнения брокера под эту закупку ещё нет (≈ по последнему курсу)"
+    if unpaid:
+        ws["A2"], ws["B2"] = "Оплата", "НЕ ОПЛАЧЕНО — цифры предварительные: ≈ по курсу последнего пополнения, уточнятся после оплаты"
     ws["A2"].font = BOLD
     ws["B2"].font = Font(name=F, color="008000")
 
-    if broker:
+    if unpaid:
+        own_invs = [i for i in invoices if not i.topup_id and not getattr(i, "via_broker", False)
+                    and (not only_awb or norm_awb(i.awb) == only_awb)]
+    elif broker:
         from .calc import broker_topup as _bt
         own_invs = [i for i in invoices if getattr(i, "via_broker", False) and not i.topup_id
                     and (not only_awb or norm_awb(i.awb) == only_awb) and not _bt(res, i)]

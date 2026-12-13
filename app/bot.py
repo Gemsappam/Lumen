@@ -2911,9 +2911,10 @@ async def awb_export_cmd(m: Message):
     await m.answer_document(BufferedInputFile(data, fname), caption=f"💳 Оплаты по MAWB {awb}")
     from .api import awb_operator_xlsx
     try:
-        d2, f2, unpaid = awb_operator_xlsx(awb)
+        d2, f2, unpaid = awb_operator_xlsx(awb, with_unpaid=True)
         await m.answer_document(BufferedInputFile(d2, f2), caption=f"📊 Учёт по MAWB {awb} (формат оператора)"
-                                + (f"\nНе оплачены, в файл не вошли: {', '.join(unpaid)}" if unpaid else ""))
+                                + (f"\n⚠️ Не оплачены: {', '.join(unpaid)} — они на листе «≈ Не оплачено», цифры "
+                                   f"предварительные (≈ по курсу последнего пополнения)" if unpaid else ""))
     except Exception as e:
         await m.answer(f"Учёт в формате оператора: {getattr(e, 'detail', e)}")
 
