@@ -113,8 +113,12 @@ def build(path, topup, topups, invoices, lines, logistics, out_path=None, awb_kg
         cell.font, cell.fill, cell.alignment, cell.border = BOLD, HFILL, CENTER, BOX
     from .lastmile import WAREHOUSE, label as _lm_label
     ws.cell(1, 15, "Себестоимость стебля до ТК МСК (Р)")
-    for c, h in ((LM, f"Доставка ТК МСК → {WAREHOUSE} (Р/стебель)"), (TOT, f"Общая себестоимость стебля до склада {WAREHOUSE} (Р)"),
-                 (FULL, "Себестоимость")):
+    from .lastmile import OFF as _LM_OFF
+    heads = ((LM, f"Доставка ТК МСК → {WAREHOUSE}: НЕ считается, добавляет оператор"),
+             (TOT, "Себестоимость стебля до ТК МСК (Р), без доставки до склада"), (FULL, "Себестоимость")) if _LM_OFF else \
+            ((LM, f"Доставка ТК МСК → {WAREHOUSE} (Р/стебель)"), (TOT, f"Общая себестоимость стебля до склада {WAREHOUSE} (Р)"),
+             (FULL, "Себестоимость"))
+    for c, h in heads:
         cell = ws.cell(1, c, h)
         cell.font, cell.fill, cell.alignment, cell.border = BOLD, HFILL, CENTER, BOX
     ws.column_dimensions[CL(LM)].width = 16

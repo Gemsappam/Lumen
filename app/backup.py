@@ -200,10 +200,11 @@ async def flush(bot):
 
 def _admins() -> list[int]:
     try:
+        from . import roles                  # roles live in the DB; the env list may be empty on Bothost
+        return sorted(set(roles.sys_ids()))
+    except Exception:
         from .config import SYSADMIN_IDS
         return sorted(SYSADMIN_IDS)
-    except Exception:
-        return []
 
 
 def install_commit_hook():

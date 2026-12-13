@@ -710,7 +710,21 @@ async def lifespan(app):
         asyncio.create_task(_alarm())
 
     init_db()
-    seed()
+    from . import store as _st
+    _st.read()
+    if _st._BROKEN:                     # settings.json AND .bak unreadable: don't run fixes that would write
+        async def _alarm2():
+            await asyncio.sleep(15)
+            from .bot import _money_people
+            for uid in _money_people():
+                try:
+                    await bot.send_message(uid, "🚨 settings.json и его копия .bak не читаются — бот их не трогает, "
+                                                "часть функций не работает.\nСкачай последний бэкап из канала и пришли Claude.")
+                except Exception:
+                    pass
+        asyncio.create_task(_alarm2())
+    else:
+        seed()
     from . import roles
     roles.seed()
 
@@ -772,7 +786,7 @@ async def lifespan(app):
             print(f"[lumen] backup on shutdown failed: {e}", flush=True)
 
 
-VERSION = "2026-12-13s · /awb по 4 последним цифрам; надёжность: settings под замком, бэкап на каждый коммит, WAL, датчик зависаний"
+VERSION = "2026-12-13v · надёжность: листы kenya_bd слиянием под замком, ручной пуш пакингов под тем же замком, тревога при битых settings"
 
 
 async def _once_recalc_true_rate():

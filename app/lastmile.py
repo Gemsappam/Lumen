@@ -109,7 +109,7 @@ def status(key: str) -> str:
 
 def label(key: str) -> str:
     if OFF:
-        return f"доставку до склада {WAREHOUSE} считает оператор"
+        return f"без доставки до склада {WAREHOUSE} — её добавляет оператор"
     s = status(key)
     if s == "full":
         t = trip_of(key)

@@ -19,23 +19,44 @@ _LOCK = threading.RLock()
 _last_good: dict = {}
 
 
+BAK = PATH.with_suffix(".json.bak")
+_BROKEN = False          # file exists but can't be read and no good copy: refuse to write (would wipe everything)
+
+
 def read() -> dict:
-    global _last_good
+    global _last_good, _BROKEN
     with _LOCK:
         try:
             d = json.loads(PATH.read_text())
         except FileNotFoundError:
             return {}
         except ValueError:
-            print("[lumen] settings.json unreadable — using the last good copy", flush=True)
-            return dict(_last_good)
+            if _last_good:
+                print("[lumen] settings.json unreadable — using the last good copy", flush=True)
+                return dict(_last_good)
+            try:                                   # after a restart there is no copy in memory: the .bak
+                d = json.loads(BAK.read_text())
+                print("[lumen] settings.json unreadable — restored from settings.json.bak", flush=True)
+                _write_raw(json.dumps(d, ensure_ascii=False))
+            except Exception:
+                _BROKEN = True
+                print("[lumen] settings.json AND .bak unreadable — writes refused until fixed", flush=True)
+                return {}
+        _BROKEN = False
         _last_good = d
         return dict(d)
 
 
 def _write_raw(text: str):
+    if _BROKEN:
+        raise RuntimeError("settings.json unreadable — refusing to overwrite it (restore it from a backup)")
     tmp = PATH.with_suffix(".json.tmp")
     tmp.write_text(text)
+    if PATH.exists():
+        try:
+            BAK.write_bytes(PATH.read_bytes())    # previous version = .bak
+        except Exception:
+            pass
     os.replace(tmp, PATH)
 
 
@@ -49,13 +70,34 @@ def write(d: dict):
 
 
 def update(changes: dict | None = None, **kw) -> dict:
-    """Merge these keys into the CURRENT settings (fresh read under the lock) and save atomically."""
+    """Merge these keys into the CURRENT settings (fresh read under the lock) and save atomically.
+    Nothing changed -> no write (and no backup check)."""
     with _LOCK:
         d = read()
-        d.update(changes or {})
-        d.update(kw)
+        ch = {**(changes or {}), **kw}
+        if all(k in d and d[k] == v for k, v in ch.items()):
+            return d
+        d.update(ch)
         write(d)
         return d
+
+
+class edit:
+    """Read-modify-write of nested keys under the lock:  with store.edit() as d: d["picked"][k] = v"""
+
+    def __enter__(self):
+        _LOCK.acquire()
+        self.before = read()
+        self.d = json.loads(json.dumps(self.before))
+        return self.d
+
+    def __exit__(self, et, ev, tb):
+        try:
+            if et is None and self.d != self.before:
+                write(self.d)
+        finally:
+            _LOCK.release()
+        return False
 
 
 def _dirty():

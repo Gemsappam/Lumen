@@ -103,23 +103,43 @@ def clean(data: bytes, names: dict | None = None) -> bytes:
     return buf.getvalue()
 
 
+_BASES: dict = {}        # id(dict returned by _state()) -> the copy it started from (for a 3-way merge on save)
+
+
 def _state() -> dict:
+    import copy
     from .api import _settings
     st = _settings().get("kenya_bd") or {}
+    _BASES[id(st)] = copy.deepcopy(st)
     bad = [k for k, v in st.items() if v.get("packs") == "?"]        # built from kg by an older version: drop
     if bad:
         for k in bad:
             st.pop(k, None)
             (DIR / f"{k}.xlsx").unlink(missing_ok=True)
         _save_state(st)
+    while len(_BASES) > 64:
+        _BASES.pop(next(iter(_BASES)))
     return st
 
 
 def _save_state(st: dict):
-    from .api import SETTINGS, _settings
-    _store.update({"kenya_bd": st})
-    from .backup import mark_dirty
-    mark_dirty()
+    """Save only what THIS caller changed (per MAWB sheet), merged into the current settings under the lock:
+    reconcile in a thread can no longer write back an old copy over a sheet saved meanwhile.
+    Unknown origin (a dict not from _state()): set/overwrite its keys, never delete others."""
+    base = _BASES.pop(id(st), None)
+    with _store.edit() as d:
+        cur = d.setdefault("kenya_bd", {})
+        if base is None:
+            for k, v in st.items():
+                cur[k] = v
+        else:
+            for k in set(base) | set(st):
+                if st.get(k) != base.get(k):
+                    if k in st:
+                        cur[k] = st[k]
+                    else:
+                        cur.pop(k, None)
+    _BASES[id(st)] = __import__("copy").deepcopy(st)     # the same dict may be saved again later
 
 
 def store(data: bytes, info: dict, awb_key: str, farms: list[dict]):

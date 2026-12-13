@@ -61,7 +61,19 @@ def stages() -> dict:
     return out
 
 
+_RUN_LOCK = None
+
+
 async def run(bot, people: list[int]):
+    """One run at a time — two at once could send the same operator file twice."""
+    import asyncio
+    global _RUN_LOCK
+    _RUN_LOCK = _RUN_LOCK or asyncio.Lock()
+    async with _RUN_LOCK:
+        return await _run(bot, people)
+
+
+async def _run(bot, people: list[int]):
     from aiogram.types import BufferedInputFile
     from .api import _settings, SETTINGS, awb_operator_xlsx
     from .backup import mark_dirty
@@ -98,6 +110,7 @@ async def run(bot, people: list[int]):
                 pass
         sent[k] = stage
         n += 1
-        _store.update({"auto_op": sent})
+        with _store.edit() as d:
+            d.setdefault("auto_op", {})[k] = stage
         mark_dirty()
     return n

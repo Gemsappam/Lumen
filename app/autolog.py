@@ -30,10 +30,8 @@ def lock(inv_id, field: str):
     from .api import _settings, SETTINGS
     if not inv_id:
         return
-    st = _settings()
-    lk = dict(st.get("locks") or {})
-    lk[f"{inv_id}:{field}"] = datetime.now().strftime("%d.%m.%Y %H:%M")
-    _store.update({"locks": lk})
+    with _store.edit() as d:
+        d.setdefault("locks", {})[f"{inv_id}:{field}"] = datetime.now().strftime("%d.%m.%Y %H:%M")
 
 
 def _s(v):

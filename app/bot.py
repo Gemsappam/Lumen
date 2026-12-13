@@ -34,7 +34,7 @@ async def lag_watch():
         t0 = time.monotonic()
         await _a.sleep(0.5)
         late = time.monotonic() - t0 - 0.5
-        if late > 0.8:
+        if late > 0.3:
             LAG.append((datetime.now().strftime("%d.%m %H:%M:%S"), round(late, 1)))
             del LAG[:-50]
             print(f"[lumen] event loop frozen {late:.1f}s", flush=True)
@@ -154,8 +154,7 @@ async def on_error(event):
     try:                                           # the system admin sees every failure with its place in the code
         import traceback
         tb = "".join(traceback.format_exception(event.exception))[-1500:]
-        from .config import SYSADMIN_IDS
-        for uid in SYSADMIN_IDS:
+        for uid in roles.sys_ids():
             await bot.send_message(uid, f"🐞 {who or 'ошибка'}\n{tb}")
     except Exception:
         pass
@@ -2371,7 +2370,7 @@ async def forwarded_from_channel(m: Message):
 @dp.message(pv, sysf, Command("slow"))
 async def slow_cmd(m: Message):
     frozen = (f"🧊 Бот замирал целиком (никому не отвечал) — {len(LAG)} раз, всего {sum(x[1] for x in LAG):.0f} с:\n"
-              + "\n".join(f"{t} · {d:g} с" for t, d in LAG[-15:])) if LAG else "🧊 Ни разу не замирал целиком дольше 0.8 с."
+              + "\n".join(f"{t} · {d:g} с" for t, d in LAG[-15:])) if LAG else "🧊 Ни разу не замирал целиком дольше 0.3 с."
     slow = ("🐢 Долгие действия (AI-чтение документов тут нормально 20–60 с):\n"
             + "\n".join(f"{t} · {d:g} с · {w}" for t, d, w in SLOW[-20:])) if SLOW else "🐢 Действий дольше 1.5 с не было."
     await m.answer("С последнего перезапуска:\n\n" + frozen + "\n\n" + slow)
@@ -2906,6 +2905,20 @@ async def packing_cmd(m: Message):
                          "(в супергруппе — внутри нужной темы). Убрать: /packing_off там же.")
 
 
+def _lib_versions() -> str:
+    """What Bothost really installed — to pin requirements.txt to exactly these (==)."""
+    import sys
+    from importlib.metadata import version
+    out = [f"python {sys.version.split()[0]}"]
+    for p in ("aiogram", "anthropic", "fastapi", "uvicorn", "sqlmodel", "SQLAlchemy", "pydantic", "openpyxl",
+              "pypdfium2", "pillow", "telethon", "python-docx", "xlrd", "python-multipart", "python-dotenv"):
+        try:
+            out.append(f"{p}=={version(p)}")
+        except Exception:
+            pass
+    return ", ".join(out)
+
+
 @dp.message(pv, sysf, Command("status"))
 async def status_cmd(m: Message):
     """Why didn't a truck message reach the staff chat? Shows what the reader really sees and where it posts."""
@@ -2918,6 +2931,7 @@ async def status_cmd(m: Message):
                                                       for t in staffnotify.targets())
                                            or "НЕТ чатов — напиши /notify_here в чате склада"),
              "📦 Пакинги → " + (", ".join(t['title'] for t in packing.targets()) or "нет"),
+             "🧩 Версии: " + _lib_versions(),
              "", "Последнее, что читатель реально получил из групп:"]
     if reader.SEEN:
         for x in reader.SEEN[-8:]:
@@ -3033,7 +3047,13 @@ REMINDER_SLOTS = [(1, 10), (2, 10)]   # (weekday Mon=0, hour MSK): Tuesday 10:00
 
 
 async def push_packing_all(awb_key: str | None = None, only: list[str] | None = None) -> dict:
-    """«Push»: packing lists of ALL goods in transit (with a MAWB) -> every packing chat, again."""
+    """«Push»: packing lists of ALL goods in transit (with a MAWB) -> every packing chat, again.
+    Same lock as the automatic sending — they share the list of posted message ids."""
+    async with _PACK_LOCK:
+        return await _push_packing_all(awb_key, only)
+
+
+async def _push_packing_all(awb_key: str | None = None, only: list[str] | None = None) -> dict:
     from aiogram.types import BufferedInputFile
     from . import packing, reader
     tg, sender = packing.targets(), reader.RBOT
@@ -3351,9 +3371,17 @@ async def _tell_stuck(stuck: dict):
 
 
 _RECON_AT = (-1, 0.0)
+_PACK_LOCK = asyncio.Lock()
 
 
 async def send_packing_lists():
+    """One run at a time (scheduler tick + a handler at once used to run two reconciles and could post a packing
+    twice: the «already sent» check is before the upload, the mark after)."""
+    async with _PACK_LOCK:
+        await _send_packing_lists()
+
+
+async def _send_packing_lists():
     """Every invoice that got a MAWB -> its packing list (.xlsx, no prices) to every packing chat.
     Kenya: only after the MAWB box breakdown, which is posted right before."""
     from . import packing, reader
@@ -3369,7 +3397,9 @@ async def send_packing_lists():
             await asyncio.to_thread(_kbr.reconcile)       # names / MAWB / kg — 2+ s on real data: never on the loop
         except Exception as e:
             print(f"[lumen] reconcile: {e}", flush=True)
-        _RECON_AT = (_bk.DATA_VERSION, time.time())       # its own writes don't re-trigger it
+        # remember the version seen BEFORE it ran: any commit during the run (another invoice of a batch, or
+        # reconcile's own) makes the next tick run it again — idempotent, so that second run settles it
+        _RECON_AT = (v, time.time())
     while _kbr.MOVED:
         txt = _kbr.MOVED.pop(0)
         for uid in _money_people():

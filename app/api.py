@@ -1421,9 +1421,9 @@ async def split_invoice(inv_id: int, body: SplitIn, uid: int = Depends(writer)):
         farm, own_awb = inv.farm, inv.awb
     if not kg:
         raise HTTPException(400, f"В разбивке MAWB {awb} нет кг фермы {farm} — сначала загрузи разбивку этого MAWB")
-    ex = dict(_settings().get("extra_freight") or {})
-    ex[str(inv_id)] = {**(ex.get(str(inv_id)) or {}), k: float(kg)}
-    _store.update({"extra_freight": ex})
+    with _store.edit() as d:
+        ex = d.setdefault("extra_freight", {})
+        ex[str(inv_id)] = {**(ex.get(str(inv_id)) or {}), k: float(kg)}
     with session() as s:
         inv = s.get(Invoice, inv_id)
         inv.note = ((inv.note or "") + f" · часть коробок прилетела MAWB {awb} ({kg:g} кг) — логистика с обоих рейсов").strip(" ·")
@@ -2356,7 +2356,7 @@ async def export_topups(ids: list[int], uid: int, caption: str, audience: str = 
     operator: a separate file with plain numbers — no «Пополнения», no ТК share columns."""
     from aiogram.types import FSInputFile
     from openpyxl import load_workbook
-    tmp = DATA_DIR / "export_multi.xlsx"
+    tmp = DATA_DIR / f"export_multi_{uuid.uuid4().hex[:6]}.xlsx"     # own file: a parallel export can't overwrite it
 
     def _build():                              # heavy openpyxl work: in a thread, one export at a time
         names = []
@@ -2366,7 +2366,6 @@ async def export_topups(ids: list[int], uid: int, caption: str, audience: str = 
                 kg, bd = _awb_kg(s), _awb_breakdown(s)
                 tmap = {t.id: t for t in tops}
                 # master always gets the fresh formulas version
-                tmp = DATA_DIR / "export_multi.xlsx"
                 if MASTER_XLSX.exists():
                     shutil.copy(MASTER_XLSX, tmp)
                 else:
@@ -2418,9 +2417,9 @@ async def export_topups(ids: list[int], uid: int, caption: str, audience: str = 
                 await _lastmile_nag(uid, ids)
         except Exception as e:
             print("[lumen] lastmile nag:", e, flush=True)
-    if out != tmp:
+    for f in {out, tmp}:
         try:
-            out.unlink()
+            f.unlink()
         except Exception:
             pass
     return names
@@ -2789,13 +2788,12 @@ def _picked() -> dict:
 def mark_picked(awb: str, picked: bool = True) -> list[str]:
     """«Забрал со склада ТК» for a whole MAWB -> its goods leave the stock. Returns farms."""
     k = norm_awb(awb)
-    st = _settings()
-    pk = dict(st.get("picked") or {})
-    if picked:
-        pk[k] = datetime_now_str()
-    else:
-        pk.pop(k, None)
-    _store.update({"picked": pk})
+    with _store.edit() as d:
+        pk = d.setdefault("picked", {})
+        if picked:
+            pk[k] = datetime_now_str()
+        else:
+            pk.pop(k, None)
     from .backup import mark_dirty
     mark_dirty()
     with session() as s:
