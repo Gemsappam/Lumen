@@ -23,17 +23,49 @@ from .config import DATA_DIR, MASTER_XLSX
 BACKUP_CHAT_ID = os.getenv("BACKUP_CHAT_ID", "").strip()
 DB_PATH = DATA_DIR / "lumen.db"
 DEBOUNCE_SEC = 60
-MIN_GAP_SEC = 300          # at most one automatic backup per 5 minutes
+MIN_GAP_SEC = 60           # at most one automatic backup per minute (deploys wipe the disk — don't sit on changes)
 HASH_FILE = DATA_DIR / ".last_backup_hash"
 FIX_BUDGET = 6_000_000          # bytes of /fix originals per backup
 TG_LIMIT = 19_500_000           # Telegram: a bot can download files up to 20 MB
 BLOCKED = ""                    # set when restore failed: never overwrite the good backup with an empty DB
 
 _dirty = asyncio.Event()
+DATA_VERSION = 0                # bumped on every DB commit that wrote something (lets periodic jobs skip idle ticks)
+_LOOP = None                    # the bot's event loop (set by backup_loop) — mark_dirty is called from threads too
 
 
 def mark_dirty():
-    _dirty.set()
+    """Safe from any thread: FastAPI handlers, to_thread work, the SQLAlchemy commit hook."""
+    loop = _LOOP
+    if loop is None:
+        _dirty.set()
+        return
+    try:
+        if asyncio.get_running_loop() is loop:
+            _dirty.set()
+            return
+    except RuntimeError:
+        pass
+    try:
+        loop.call_soon_threadsafe(_dirty.set)
+    except RuntimeError:            # loop closed (shutdown)
+        pass
+
+
+# volatile bookkeeping in settings.json (scheduler slots, mail cursor) — kept in the zip, but a change there alone
+# is not a reason to post a new backup
+_VOLATILE = ("last_", "smart_day", "gmail_since", "gmail_seen", "arr_snooze")
+
+
+def _settings_for_hash() -> bytes:
+    import json
+    p = DATA_DIR / "settings.json"
+    try:
+        d = json.loads(p.read_text())
+    except Exception:
+        return p.read_bytes() if p.exists() else b""
+    return json.dumps({k: v for k, v in d.items() if not k.startswith(_VOLATILE)}, sort_keys=True,
+                      ensure_ascii=False).encode()
 
 
 def _make_zip() -> bytes:
@@ -93,7 +125,8 @@ def _content_hash() -> str:
                 h.update(line.encode())
         finally:
             con.close()
-    for p in [MASTER_XLSX, DATA_DIR / "settings.json"] + sorted((DATA_DIR / "drafts").glob("*.json")) \
+    h.update(b"settings.json"); h.update(_settings_for_hash())
+    for p in [MASTER_XLSX] + sorted((DATA_DIR / "drafts").glob("*.json")) \
             + sorted((DATA_DIR / "breakdowns").glob("*.xlsx")):
         if p.exists():
             h.update(p.name.encode()); h.update(p.read_bytes())
@@ -117,6 +150,15 @@ async def backup_now(bot, reason: str = "auto", force: bool = False):
         FIX_BUDGET = 0                         # emergency: DB + sheets only
         data = await asyncio.to_thread(_make_zip)
         print(f"[lumen] backup too big, /fix originals dropped -> {len(data) // 1024} KB", flush=True)
+        if len(data) > TG_LIMIT:               # still too big: a bot can't download it back — never pin it
+            print(f"[lumen] backup REFUSED: {len(data) // 1024} KB > Telegram download limit", flush=True)
+            for uid in _admins():
+                try:
+                    await bot.send_message(uid, f"🚨 Бэкап {len(data) // 1_000_000} МБ — больше лимита Telegram (20 МБ), "
+                                                "его нельзя было бы восстановить. Не закрепил старый. Напиши разработчику.")
+                except Exception:
+                    pass
+            return False
     name = f"lumen_{datetime.now():%Y-%m-%d_%H-%M}.zip"
     msg = await bot.send_document(BACKUP_CHAT_ID, BufferedInputFile(data, name),
                                   caption=f"💾 бэкап ({reason})", disable_notification=True)
@@ -151,13 +193,44 @@ async def restore_if_empty(bot) -> str:
 
 
 async def flush(bot):
-    """On shutdown/restart: don't lose changes still waiting for the debounce."""
-    if _dirty.is_set():
-        _dirty.clear()
-        await backup_now(bot, "перед перезапуском")
+    """On shutdown/restart: always try — the content hash skips it when nothing changed since the last backup."""
+    _dirty.clear()
+    await backup_now(bot, "перед перезапуском")
+
+
+def _admins() -> list[int]:
+    try:
+        from .config import SYSADMIN_IDS
+        return sorted(SYSADMIN_IDS)
+    except Exception:
+        return []
+
+
+def install_commit_hook():
+    """Every committed DB write marks the backup dirty — no more relying on ~55 hand-placed mark_dirty() calls
+    (booking an invoice from the chat had none)."""
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session as _S
+    if getattr(install_commit_hook, "_done", False):
+        return
+    def _flushed(session, ctx):
+        session.info["lumen_wrote"] = True
+
+    def _committed(session):
+        global DATA_VERSION
+        if session.info.pop("lumen_wrote", False):     # read-only sessions that call commit() don't count
+            DATA_VERSION += 1
+            mark_dirty()
+
+    event.listen(_S, "after_flush", _flushed)
+    event.listen(_S, "after_commit", _committed)
+    install_commit_hook._done = True
 
 
 async def backup_loop(bot):
+    global _LOOP
+    _LOOP = asyncio.get_running_loop()
+    install_commit_hook()
     while True:
         await _dirty.wait()
         await asyncio.sleep(DEBOUNCE_SEC)      # collect a burst of edits into one backup

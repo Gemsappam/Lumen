@@ -14,6 +14,7 @@ from itertools import combinations
 from sqlmodel import select
 
 from .models import Invoice, TopUp, session
+from . import store as _store
 
 
 def _d(s: str):
@@ -36,7 +37,7 @@ def _settings():
 
 def _save(**kw):
     from .api import SETTINGS
-    SETTINGS.write_text(json.dumps({**_settings(), **kw}, ensure_ascii=False))
+    _store.update(kw)
 
 
 def seen(order_no: str) -> bool:

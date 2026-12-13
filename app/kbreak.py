@@ -11,6 +11,7 @@ import json
 import re
 
 from .config import DATA_DIR
+from . import store as _store
 
 DIR = DATA_DIR / "breakdowns"
 DIR.mkdir(exist_ok=True)
@@ -116,7 +117,7 @@ def _state() -> dict:
 
 def _save_state(st: dict):
     from .api import SETTINGS, _settings
-    SETTINGS.write_text(json.dumps({**_settings(), "kenya_bd": st}, ensure_ascii=False))
+    _store.update({"kenya_bd": st})
     from .backup import mark_dirty
     mark_dirty()
 

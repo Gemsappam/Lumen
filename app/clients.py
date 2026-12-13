@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from sqlmodel import select
 
 from .models import Invoice, session
+from . import store as _store
 
 FRESH = timedelta(hours=12)
 
@@ -34,7 +35,7 @@ def registry() -> dict:
 
 def save_registry(reg: dict):
     from .api import SETTINGS, _settings
-    SETTINGS.write_text(json.dumps({**_settings(), "markings": reg}, ensure_ascii=False))
+    _store.update({"markings": reg})
     from .backup import mark_dirty
     mark_dirty()
 

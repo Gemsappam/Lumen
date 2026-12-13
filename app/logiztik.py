@@ -14,6 +14,7 @@ from collections import OrderedDict
 from datetime import date, timedelta
 
 import aiohttp
+from . import store as _store
 
 TOKEN = os.getenv("LOGIZTIK_TOKEN", "").strip()
 CUSTOMER = os.getenv("LOGIZTIK_CUSTOMER", "").strip()
@@ -39,8 +40,8 @@ def _modes():
 
 def _save_modes(a: str, p: str, dfmt: str):
     from .api import _settings, SETTINGS
-    SETTINGS.write_text(json.dumps({**_settings(), "logiztik_auth2": a, "logiztik_params": p,
-                                    "logiztik_datefmt": dfmt}, ensure_ascii=False))
+    _store.update({"logiztik_auth2": a, "logiztik_params": p,
+                                    "logiztik_datefmt": dfmt})
 
 
 def _build(endpoint: str, params: list, auth: str, pmode: str):

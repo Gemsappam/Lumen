@@ -18,6 +18,7 @@ from datetime import datetime
 from sqlmodel import select
 
 from .models import BrokerDeposit, Farm, Invoice, Line, TopUp, session
+from . import store as _store
 
 CODES = {"TESSA": "Tessa", "POSITANO": "Tessa", "PLAZOL": "Plazoleta", "PLAZOLETA": "Plazoleta"}
 
@@ -174,7 +175,7 @@ def import_statement(data: bytes) -> dict:
                 new_buy.append(inv.id)
         s.commit()
     if _settings().get("broker_opening") is None:            # first statement: balance before the bot
-        SETTINGS.write_text(__import__("json").dumps({**_settings(), "broker_opening": {"usd": st["opening"], "rate": None}}))
+        _store.update({"broker_opening": {"usd": st["opening"], "rate": None}})
     mark_dirty()
     return {"new_dep": new_dep, "new_buy": new_buy, "linked": linked, "opening": st["opening"], "ops": st["ops"],
             "new_farms": new_farms, "fee_fix": sorted(set(fee_fix))}

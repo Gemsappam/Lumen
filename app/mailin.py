@@ -25,6 +25,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header, make_header
 from email.utils import parseaddr, parsedate_to_datetime
+from . import store as _store
 
 USER = os.getenv("GMAIL_USER", "").strip()
 HOST = os.getenv("GMAIL_IMAP_HOST", "imap.gmail.com").strip()   # other providers: imap.yandex.com, outlook.office365.com…
@@ -370,12 +371,8 @@ def rescan(hours: float = 48, again: bool = False) -> None:
     again=True also shows files that were already shown once."""
     from .api import SETTINGS, _settings
     import json
-    st = _settings()
-    st["gmail_since"] = time.time() - hours * 3600
-    st["gmail_seen"] = []
-    if again:
-        st["gmail_hashes"] = []
-    SETTINGS.write_text(json.dumps(st, ensure_ascii=False))
+    _store.update({"gmail_since": time.time() - hours * 3600, "gmail_seen": [],
+                   **({"gmail_hashes": []} if again else {})})
     WAKE.set()
 
 
@@ -385,7 +382,7 @@ def trash_add(chat: int, mid: int, caption: str):
     tr = [x for x in (_settings().get("mail_trash") or []) if not (x["chat"] == chat and x["mid"] == mid)]
     tr.append({"chat": chat, "mid": mid, "caption": caption[:300],
                "ts": datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m %H:%M")})
-    SETTINGS.write_text(json.dumps({**_settings(), "mail_trash": tr[-50:]}, ensure_ascii=False))
+    _store.update({"mail_trash": tr[-50:]})
 
 
 def trash_pop(chat: int, mid: int) -> str:
@@ -393,7 +390,7 @@ def trash_pop(chat: int, mid: int) -> str:
     import json
     tr = _settings().get("mail_trash") or []
     hit = next((x for x in tr if x["chat"] == chat and x["mid"] == mid), None)
-    SETTINGS.write_text(json.dumps({**_settings(), "mail_trash": [x for x in tr if x is not hit]}, ensure_ascii=False))
+    _store.update({"mail_trash": [x for x in tr if x is not hit]})
     return (hit or {}).get("caption", "")
 
 
@@ -430,8 +427,7 @@ async def mail_loop(bot, dp, recipients):
     STATUS["to"] = TO or recipients()
     st = _settings()
     if not st.get("gmail_since"):                     # first start: only letters from now on, not the whole inbox
-        st["gmail_since"] = time.time() - 3600
-        SETTINGS.write_text(json.dumps(st, ensure_ascii=False))
+        _store.update(gmail_since=time.time() - 3600)
     told_fail = False
     await asyncio.sleep(30)
     while True:
@@ -491,10 +487,7 @@ async def mail_loop(bot, dp, recipients):
                             except Exception:
                                 pass
                 seen.add(key)
-            st = _settings()
-            st["gmail_seen"] = list(seen)[-800:]
-            st["gmail_hashes"] = hashes[-800:]
-            SETTINGS.write_text(json.dumps(st, ensure_ascii=False))
+            _store.update(gmail_seen=list(seen)[-800:], gmail_hashes=hashes[-800:])
             told_fail = False
         except imaplib.IMAP4.error as e:
             print(f"[lumen] mail login: {e}", flush=True)

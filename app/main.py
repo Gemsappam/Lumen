@@ -14,6 +14,7 @@ from sqlmodel import select
 
 from . import api
 from .models import Farm, init_db, session
+from . import store as _store
 
 SEED = {
     "Кения": ["Zeeflora", "Tambuzi", "Heritage", "Agriflora", "Massai", "Mzurrie (Winchester farm)", "Subati",
@@ -175,7 +176,7 @@ def _seed_packing_sigs():
     for i in ids:
         packing.remember_posted(i)
         packing.mark_sent(i)
-    SETTINGS.write_text(json.dumps({**_settings(), "packing_sigs_seeded": True}))
+    _store.update({"packing_sigs_seeded": True})
 
 
 def _merge_broker_dupes():
@@ -356,7 +357,7 @@ def _fix_033_034():
             a5.note = "#034 (21.10): credit −$70.62 — 1 коробка assorted 60cm; к оплате $374.18"
             done(a5, "инвойс #034 на 5004: credit −$70.62 (коробка assorted 60cm), итог $374.18")
         s.commit()
-    SETTINGS.write_text(json.dumps({**_settings(), "fix_033_034_v2": True}, ensure_ascii=False))
+    _store.update({"fix_033_034_v2": True})
 
 
 def _fix_agri_5004_nocredit():
@@ -377,7 +378,7 @@ def _fix_agri_5004_nocredit():
             s.add(a5)
             _note(s, a5.id, a5.farm, a5.awb, "merge", "кредит −$70.62 не учитываем: инвойс $444.8, расчёт закрыт", "решение 06.11")
         s.commit()
-    SETTINGS.write_text(json.dumps({**_settings(), "fix_agri_5004_nocredit": True}, ensure_ascii=False))
+    _store.update({"fix_agri_5004_nocredit": True})
 
 
 def _fix_4956_agri150():
@@ -408,7 +409,7 @@ def _fix_4956_agri150():
         s.commit()
     st = _settings()
     sp = [x for x in (st.get("spread_awbs") or []) if x != "07448014956"]
-    SETTINGS.write_text(json.dumps({**st, "spread_awbs": sp, "fix_4956_agri150": True}, ensure_ascii=False))
+    _store.update({"spread_awbs": sp, "fix_4956_agri150": True})
 
 
 def _fix_dec_typos():
@@ -434,8 +435,7 @@ def _fix_dec_typos():
                     s.delete(l)
                 s.delete(d)
         s.commit()
-    SETTINGS.write_text(json.dumps({**_settings(), "lastmile_trips": st["lastmile_trips"], "fix_dec_typos": True},
-                                   ensure_ascii=False))
+    _store.update({"lastmile_trips": st["lastmile_trips"], "fix_dec_typos": True})
 
 
 def _clear_discrepancies():
@@ -467,7 +467,7 @@ def _fix_maua_merge():
                 and (i.invoice_no or "").startswith("FL/DL/26/001")]
         p1 = next((i for i in invs if " / часть" not in i.invoice_no), None)
         if not p1:
-            SETTINGS.write_text(json.dumps({**_settings(), "fix_maua_merge": True}, ensure_ascii=False))
+            _store.update({"fix_maua_merge": True})
             return
         for p2 in [i for i in invs if i.id != p1.id]:
             for f in ("usd_paid", "rub_paid_override", "invoice_total_usd", "farm_usd", "est_usd"):
@@ -506,8 +506,7 @@ def _fix_maua_merge():
     ex = dict(st.get("extra_freight") or {})
     ex[str(pid)] = {"07448015004": 5.0}
     sg = {c: p for c, p in (st.get("split_groups") or {}).items() if int(p) != pid}
-    SETTINGS.write_text(json.dumps({**st, "extra_freight": ex, "split_groups": sg, "fix_maua_merge": True},
-                                   ensure_ascii=False))
+    _store.update({"extra_freight": ex, "split_groups": sg, "fix_maua_merge": True})
     skip_farm("07448015004", "Maua Agritech")
 
 
@@ -533,7 +532,7 @@ def _fix_7081_actual():
                         i.weight_kg = new[i.farm]
                         s.add(i)
         s.commit()
-    SETTINGS.write_text(json.dumps({**_settings(), "fix_7081_actual": True}, ensure_ascii=False))
+    _store.update({"fix_7081_actual": True})
 
 
 def _fix_positano_7081():
@@ -557,7 +556,7 @@ def _fix_positano_7081():
                 i.weight_kg = 27.7
                 s.add(i)
         s.commit()
-    SETTINGS.write_text(json.dumps({**_settings(), "fix_positano_7081": True}, ensure_ascii=False))
+    _store.update({"fix_positano_7081": True})
 
 
 def _fix_broker_swap():
@@ -594,7 +593,7 @@ def _fix_broker_swap():
             s.add(right); s.add(wrong)
             print(f"[lumen] {farm}: MAWB {awb} moved from purchase {wrong.invoice_no} to {right.invoice_no}", flush=True)
         s.commit()
-    SETTINGS.write_text(json.dumps({**_settings(), "fix_broker_swap_1012": True}))
+    _store.update({"fix_broker_swap_1012": True})
 
 
 def seed():
@@ -652,12 +651,12 @@ def _seed_box_dims():
                         f.box_dims_json = "{}"
                         s.add(f)
                 s.commit()
-            SETTINGS.write_text(json.dumps({**_settings(), "box_dims_seeded": False}))
+            _store.update({"box_dims_seeded": False})
         return
     if st.get("box_dims_seeded"):
         return
     learn_dims(parse_message(SEED_TEXT))
-    SETTINGS.write_text(json.dumps({**_settings(), "box_dims_seeded": True}))
+    _store.update({"box_dims_seeded": True})
 
 
 def _seed_farms():
@@ -738,6 +737,8 @@ async def lifespan(app):
         tasks.append(asyncio.create_task(backup.backup_loop(bot)))
         from .bot import scheduler_loop
         tasks.append(asyncio.create_task(scheduler_loop()))
+        from .bot import lag_watch
+        tasks.append(asyncio.create_task(lag_watch()))
         tasks.append(asyncio.create_task(_once_recalc_true_rate()))
         from . import mailin
         from .bot import _money_people
@@ -771,7 +772,7 @@ async def lifespan(app):
             print(f"[lumen] backup on shutdown failed: {e}", flush=True)
 
 
-VERSION = "2026-12-13q · /awb: лист «≈ Не оплачено» для оператора; даты 10.11, кг Meral; оплаты по скринам Bybit"
+VERSION = "2026-12-13s · /awb по 4 последним цифрам; надёжность: settings под замком, бэкап на каждый коммит, WAL, датчик зависаний"
 
 
 async def _once_recalc_true_rate():
@@ -796,7 +797,7 @@ async def _once_recalc_true_rate():
             print(f"[lumen] recalc export to {uid} failed: {e}", flush=True)
     print(f"[lumen] пересчёт по истинному курсу: {'отправлен' if sent else 'НЕ отправлен'} ({len(ids)} пополнений)", flush=True)
     if sent:
-        SETTINGS.write_text(json.dumps({**_settings(), "true_rate_v2": True}))
+        _store.update({"true_rate_v2": True})
 
 
 app = FastAPI(lifespan=lifespan)

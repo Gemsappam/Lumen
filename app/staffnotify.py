@@ -10,6 +10,7 @@ Posted by the neutral reader bot into the chats registered with /notify_here.
 import html
 import json
 import re
+from . import store as _store
 
 CODES = {"NBO": "🇰🇪 Кения", "BOG": "🇨🇴 Колумбия", "MDE": "🇨🇴 Колумбия", "UIO": "🇪🇨 Эквадор", "GYE": "🇪🇨 Эквадор"}
 AWB_RE = r"\d{3}[\s\-]?\d{4}\s?\d{4}"
@@ -43,7 +44,7 @@ def targets() -> list[dict]:
 
 def set_targets(ts: list[dict]):
     from .api import SETTINGS, _settings
-    SETTINGS.write_text(json.dumps({**_settings(), "notify_targets": ts}, ensure_ascii=False))
+    _store.update({"notify_targets": ts})
     from .backup import mark_dirty
     mark_dirty()
 

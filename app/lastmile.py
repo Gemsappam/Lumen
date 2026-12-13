@@ -10,6 +10,7 @@ settings.json:
 import json
 import time
 from datetime import datetime, timedelta
+from . import store as _store
 
 WAREHOUSE = "Опт Склад Бауманская"
 
@@ -21,7 +22,7 @@ def _st():
 
 def _write(**kw):
     from .api import SETTINGS
-    SETTINGS.write_text(json.dumps({**_st(), **kw}, ensure_ascii=False))
+    _store.update(kw)
     from .backup import mark_dirty
     mark_dirty()
 

@@ -11,6 +11,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from sqlmodel import select
 
 from .models import Invoice, Line, session
+from . import store as _store
 
 F = "Arial"
 thin = Side(style="thin", color="BFBFBF")
@@ -240,7 +241,7 @@ def targets() -> list[dict]:
 
 def set_targets(t: list[dict]):
     from .api import SETTINGS, _settings
-    SETTINGS.write_text(json.dumps({**_settings(), "packing_targets": t}))
+    _store.update({"packing_targets": t})
     from .backup import mark_dirty
     mark_dirty()
 
@@ -393,7 +394,7 @@ def remember_posted(inv_id: int):
     k, h = signature(inv_id)
     if k:
         st = _settings()
-        SETTINGS.write_text(json.dumps({**st, "packing_sigs": {**(st.get("packing_sigs") or {}), k: h}}, ensure_ascii=False))
+        _store.update({"packing_sigs": {**(st.get("packing_sigs") or {}), k: h}})
 
 
 def mark_sent(inv_id: int):

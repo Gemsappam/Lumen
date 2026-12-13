@@ -11,6 +11,7 @@ from datetime import datetime
 from sqlmodel import select
 
 from .models import AutoLog, Invoice, session
+from . import store as _store
 
 FIELDS = {"awb": "MAWB", "weight_kg": "кг", "arrived_at": "прибыл", "invoice_date": "дата инвойса",
           "truck": "машина", "merge": "слияние закупок", "line_kg": "вес строки", "opening": "баланс до бота", "boxes": "пакинг-лист", "skip": "инвойса не будет", "split": "часть другим MAWB"}
@@ -32,7 +33,7 @@ def lock(inv_id, field: str):
     st = _settings()
     lk = dict(st.get("locks") or {})
     lk[f"{inv_id}:{field}"] = datetime.now().strftime("%d.%m.%Y %H:%M")
-    SETTINGS.write_text(json.dumps({**st, "locks": lk}, ensure_ascii=False))
+    _store.update({"locks": lk})
 
 
 def _s(v):

@@ -23,6 +23,21 @@ dp = Dispatcher()
 
 # ---- how slow is the bot really: every update over 1.5 s is logged; /slow shows the last ones -------------
 SLOW: list = []
+LAG: list = []           # moments the event loop was frozen (nobody got an answer during that time)
+
+
+async def lag_watch():
+    """Sleeps 0.5 s in a loop; waking up late = something blocked the whole bot. That wait is what feels «laggy»
+    (a handler's own time doesn't show it)."""
+    import asyncio as _a
+    while True:
+        t0 = time.monotonic()
+        await _a.sleep(0.5)
+        late = time.monotonic() - t0 - 0.5
+        if late > 0.8:
+            LAG.append((datetime.now().strftime("%d.%m %H:%M:%S"), round(late, 1)))
+            del LAG[:-50]
+            print(f"[lumen] event loop frozen {late:.1f}s", flush=True)
 
 
 @dp.update.outer_middleware()
@@ -45,6 +60,7 @@ async def _timing(handler, event, data):
 pv = F.chat.type == "private"          # every dp.message handler is private-only; groups -> `grp` router
 from . import roles
 from . import mailin as _mailin
+from . import store as _store
 ops = F.from_user.id.func(lambda i: roles.role_of(i) is not None)          # any registered user
 wr = F.from_user.id.func(lambda i: roles.can_write(roles.role_of(i)))       # sys + super
 sysf = F.from_user.id.func(lambda i: roles.role_of(i) == "sys")
@@ -119,10 +135,28 @@ async def setup_menu_button():
 async def on_error(event):
     import logging
     logging.exception("handler error", exc_info=event.exception)
+    err = f"{type(event.exception).__name__}: {str(event.exception)[:300]}"
+    who = ""
     try:
         msg = event.update.message
+        cq = event.update.callback_query
         if msg:
-            await msg.answer(f"❌ Ошибка: {type(event.exception).__name__}: {str(event.exception)[:300]}")
+            await msg.answer(f"❌ Ошибка: {err}")
+            who = f"сообщение от {msg.from_user.id}: {(msg.text or msg.caption or 'файл')[:40]}"
+        elif cq:                                   # a button failed: before, the user saw nothing at all
+            who = f"кнопка {cq.data} от {cq.from_user.id}"
+            try:
+                await cq.answer(f"❌ Не получилось: {err[:180]}", show_alert=True)
+            except Exception:
+                await bot.send_message(cq.from_user.id, f"❌ Кнопка не сработала: {err}")
+    except Exception:
+        pass
+    try:                                           # the system admin sees every failure with its place in the code
+        import traceback
+        tb = "".join(traceback.format_exception(event.exception))[-1500:]
+        from .config import SYSADMIN_IDS
+        for uid in SYSADMIN_IDS:
+            await bot.send_message(uid, f"🐞 {who or 'ошибка'}\n{tb}")
     except Exception:
         pass
     return True
@@ -2336,11 +2370,11 @@ async def forwarded_from_channel(m: Message):
 
 @dp.message(pv, sysf, Command("slow"))
 async def slow_cmd(m: Message):
-    if not SLOW:
-        await m.answer("С последнего перезапуска ничего дольше 1.5 с не было (чтение документов AI сюда тоже попадает).")
-        return
-    await m.answer("🐢 Медленные действия (с последнего перезапуска):\n"
-                   + "\n".join(f"{t} · {d:g} с · {w}" for t, d, w in SLOW[-30:]))
+    frozen = (f"🧊 Бот замирал целиком (никому не отвечал) — {len(LAG)} раз, всего {sum(x[1] for x in LAG):.0f} с:\n"
+              + "\n".join(f"{t} · {d:g} с" for t, d in LAG[-15:])) if LAG else "🧊 Ни разу не замирал целиком дольше 0.8 с."
+    slow = ("🐢 Долгие действия (AI-чтение документов тут нормально 20–60 с):\n"
+            + "\n".join(f"{t} · {d:g} с · {w}" for t, d, w in SLOW[-20:])) if SLOW else "🐢 Действий дольше 1.5 с не было."
+    await m.answer("С последнего перезапуска:\n\n" + frozen + "\n\n" + slow)
 
 
 @dp.message(pv, sysf, Command("backup"))
@@ -2853,7 +2887,7 @@ async def mark_cmd(m: Message):
         await m.answer(f"Маркировка по умолчанию: {marking()}\nСменить: `/mark НОВАЯ`", parse_mode="Markdown")
         return
     new = arg[0].strip().upper()
-    SETTINGS.write_text(json.dumps({**_settings(), "marking": new}))
+    _store.update({"marking": new})
     from .backup import mark_dirty
     mark_dirty()
     await m.answer(f"✅ Новые инвойсы идут с маркировкой {new}. У отдельного инвойса её можно поменять в приложении.")
@@ -2895,28 +2929,63 @@ async def status_cmd(m: Message):
     await m.answer("\n".join(lines)[:4000])
 
 
-@dp.message(pv, wr, Command("awb"))
-async def awb_export_cmd(m: Message):
+def _awb_by_tail(text: str) -> list[str]:
+    """«/awb 0353» -> every known MAWB ending in these digits (newest first)."""
+    from .models import Invoice
+    from .calc import norm_awb
+    tails = re.findall(r"\d{3,10}", (text or "").replace("/awb", ""))
+    if not tails:
+        return []
+    tail = tails[0]
+    seen, out = set(), []
+    with session() as s:
+        for i in sorted(s.exec(select(Invoice)).all(), key=lambda x: -x.id):
+            k = norm_awb(i.awb or "")
+            if k and k.endswith(tail) and k not in seen:
+                seen.add(k)
+                out.append(i.awb)
+    return out
+
+
+async def _send_awb_files(uid: int, awb: str):
     from aiogram.types import BufferedInputFile
-    from .api import awb_payments_xlsx
-    awb = ai.find_mawb(m.text or "")
-    if not awb:
-        await m.answer("Напиши так: /awb 074-48014901")
-        return
+    from .api import awb_payments_xlsx, awb_operator_xlsx
     try:
-        data, fname = awb_payments_xlsx(awb)
+        data, fname = await asyncio.to_thread(awb_payments_xlsx, awb)
+        await bot.send_document(uid, BufferedInputFile(data, fname), caption=f"💳 Оплаты по MAWB {awb}")
     except Exception as e:
-        await m.answer(f"Не получилось: {getattr(e, 'detail', e)}")
-        return
-    await m.answer_document(BufferedInputFile(data, fname), caption=f"💳 Оплаты по MAWB {awb}")
-    from .api import awb_operator_xlsx
+        await bot.send_message(uid, f"Оплаты по {awb}: {getattr(e, 'detail', e)}")
     try:
-        d2, f2, unpaid = awb_operator_xlsx(awb, with_unpaid=True)
-        await m.answer_document(BufferedInputFile(d2, f2), caption=f"📊 Учёт по MAWB {awb} (формат оператора)"
+        d2, f2, unpaid = await asyncio.to_thread(awb_operator_xlsx, awb, True)
+        await bot.send_document(uid, BufferedInputFile(d2, f2), caption=f"📊 Учёт по MAWB {awb} (формат оператора)"
                                 + (f"\n⚠️ Не оплачены: {', '.join(unpaid)} — они на листе «≈ Не оплачено», цифры "
                                    f"предварительные (≈ по курсу последнего пополнения)" if unpaid else ""))
     except Exception as e:
-        await m.answer(f"Учёт в формате оператора: {getattr(e, 'detail', e)}")
+        await bot.send_message(uid, f"Учёт в формате оператора: {getattr(e, 'detail', e)}")
+
+
+@dp.message(pv, wr, Command("awb"))
+async def awb_export_cmd(m: Message):
+    awb = ai.find_mawb(m.text or "")
+    if not awb:
+        hits = _awb_by_tail(m.text or "")
+        if len(hits) == 1:
+            awb = hits[0]
+        elif hits:
+            await m.answer("Таких MAWB несколько — какой?",
+                           reply_markup=_kb([[(h, f"awbx:{re.sub(r'[^0-9]', '', h)}")] for h in hits[:8]]))
+            return
+        else:
+            await m.answer("Не нашёл такой MAWB. Напиши последние 4 цифры (/awb 0353) или весь номер (/awb 065-50230353).")
+            return
+    await _send_awb_files(m.from_user.id, awb)
+
+
+@dp.callback_query(F.data.startswith("awbx:"), wr)
+async def awb_pick_cb(c: CallbackQuery):
+    await c.answer()
+    d = c.data.split(":", 1)[1]
+    await _send_awb_files(c.from_user.id, f"{d[:3]}-{d[3:]}")
 
 
 @dp.message(pv, sysf, Command("notify_reset"))
@@ -3272,13 +3341,16 @@ async def _tell_stuck(stuck: dict):
             hold = "поставка ЖДЁТ эту ферму" if not kbreak.is_sent(key) else "поставка уже ушла — этот пакинг уйдёт отдельно, как только исправишь"
             msgs.append(f"⛔️ Пакинг {farm} · MAWB {awb} НЕ уходит: {what}.\n   Что сделать: {fix}.\n   ({hold})")
     told = {k: v for k, v in told.items() if k in alive}
-    SETTINGS.write_text(json.dumps({**_settings(), "stuck_told": told}, ensure_ascii=False))
+    _store.update({"stuck_told": told})
     for m in msgs:
         for uid in _money_people():
             try:
                 await bot.send_message(uid, m)
             except Exception:
                 pass
+
+
+_RECON_AT = (-1, 0.0)
 
 
 async def send_packing_lists():
@@ -3289,10 +3361,15 @@ async def send_packing_lists():
     if not tg or not sender:
         return
     from . import kbreak as _kbr
-    try:
-        _kbr.reconcile()                                  # names / MAWB / kg — the shipment completes by itself
-    except Exception as e:
-        print(f"[lumen] reconcile: {e}", flush=True)
+    from . import backup as _bk
+    global _RECON_AT
+    v = _bk.DATA_VERSION
+    if v != _RECON_AT[0] or time.time() - _RECON_AT[1] > 600:   # only after a change, or every 10 min
+        try:
+            await asyncio.to_thread(_kbr.reconcile)       # names / MAWB / kg — 2+ s on real data: never on the loop
+        except Exception as e:
+            print(f"[lumen] reconcile: {e}", flush=True)
+        _RECON_AT = (_bk.DATA_VERSION, time.time())       # its own writes don't re-trigger it
     while _kbr.MOVED:
         txt = _kbr.MOVED.pop(0)
         for uid in _money_people():
@@ -3714,7 +3791,7 @@ async def logiztik_sync(report_to: int | None = None) -> str:
                 kbreak._save_state(stt)
             lines.append(f"{awb}: {len(boxes)} кор. — внёс как консолидационный лист")
         seen[key] = len(boxes)
-    SETTINGS.write_text(json.dumps({**_settings(), "logiztik_seen": seen}, ensure_ascii=False))
+    _store.update({"logiztik_seen": seen})
     return "🛰 Logiztik: " + ("\n".join(lines) if lines else "новых поставок нет")
 
 
@@ -3873,7 +3950,7 @@ async def arrival_answer(c: CallbackQuery):
         st = _settings()
         sn = st.get("arr_snooze") or {}
         sn[k] = (_d.now() + _td(days=3)).strftime("%Y-%m-%d")
-        SETTINGS.write_text(json.dumps({**st, "arr_snooze": sn}))
+        _store.update({"arr_snooze": sn})
         await c.message.edit_text(c.message.text.split(" Прибыл?")[0] + " — ок, спрошу через 3 дня.")
 
 
@@ -3893,7 +3970,7 @@ async def scheduler_loop():
             slot3 = now.strftime("%Y-%m-%d-%H") if now.hour in (9, 12, 15, 18, 21) else None
             if done or (slot3 and _settings().get("last_dsc") != slot3):
                 if slot3:
-                    SETTINGS.write_text(json.dumps({**_settings(), "last_dsc": slot3}))
+                    _store.update({"last_dsc": slot3})
                 await discrepancy_alert()
             if done:
                 txt = "📦 Прибыло на склад (по сообщению Floratrack +1 ч):\n" + "\n".join(
@@ -3913,7 +3990,7 @@ async def scheduler_loop():
                     slot = now.strftime(f"%Y-%m-%d-{hh}")
             st = _settings()
             if now.hour == 11 and now.minute < 15 and st.get("last_missing") != now.strftime("%Y-%m-%d"):
-                SETTINGS.write_text(json.dumps({**st, "last_missing": now.strftime("%Y-%m-%d")}))
+                _store.update({"last_missing": now.strftime("%Y-%m-%d")})
                 st = _settings()
                 await missing_reminder()
                 await expolanka_reminder()
@@ -3921,16 +3998,16 @@ async def scheduler_loop():
                 await pickup_check()
                 await lastmile_reminder()
             if st.get("last_autosend") != now.strftime("%Y-%m-%d-%H"):
-                SETTINGS.write_text(json.dumps({**st, "last_autosend": now.strftime("%Y-%m-%d-%H")}))
+                _store.update({"last_autosend": now.strftime("%Y-%m-%d-%H")})
                 st = _settings()
                 await autosend_op()
             if now.hour == 8 and now.minute < 15 and st.get("last_watch") != now.strftime("%Y-%m-%d"):
-                SETTINGS.write_text(json.dumps({**st, "last_watch": now.strftime("%Y-%m-%d")}))
+                _store.update({"last_watch": now.strftime("%Y-%m-%d")})
                 st = _settings()
                 await watch_check()
             lz_slot = now.strftime("%Y-%m-%d-%H") if now.hour in (9, 12, 15, 18, 21) and now.minute < 15 else None
             if lz_slot and st.get("last_lz") != lz_slot:
-                SETTINGS.write_text(json.dumps({**st, "last_lz": lz_slot}))
+                _store.update({"last_lz": lz_slot})
                 st = _settings()
                 from . import logiztik as _lz
                 if _lz.enabled():
@@ -3939,7 +4016,7 @@ async def scheduler_loop():
                     except Exception as e:
                         print(f"[lumen] logiztik: {e}", flush=True)
             if now.weekday() == 1 and now.hour == 10 and now.minute < 15 and st.get("last_bf") != now.strftime("%Y-%m-%d"):
-                SETTINGS.write_text(json.dumps({**st, "last_bf": now.strftime("%Y-%m-%d")}))
+                _store.update({"last_bf": now.strftime("%Y-%m-%d")})
                 st = _settings()
                 for uid in _money_people():
                     try:
@@ -3950,7 +4027,7 @@ async def scheduler_loop():
                     except Exception:
                         pass
             if slot and st.get("last_reminder") != slot:
-                SETTINGS.write_text(json.dumps({**st, "last_reminder": slot}))
+                _store.update({"last_reminder": slot})
                 await payment_reminder()
         except Exception as e:
             print(f"[lumen] scheduler: {e}", flush=True)
@@ -4147,7 +4224,7 @@ async def reader_join_choice(c: CallbackQuery):
     await c.answer()
     if what == "ft":
         st = _settings()
-        SETTINGS.write_text(json.dumps({**st, "ft_chats": sorted(set((st.get("ft_chats") or []) + [cid]))}))
+        _store.update({"ft_chats": sorted(set((st.get("ft_chats") or []) + [cid]))})
         txt = f"✅ «{title}» — чат ТК МСК. Сообщения о машинах буду разбирать сами."
     elif what == "pk":
         if ctype == "supergroup":
@@ -4219,7 +4296,7 @@ async def ft_chat_yes(c: CallbackQuery):
     _, cid, ts = c.data.split(":")
     cid = int(cid)
     st = _settings()
-    SETTINGS.write_text(json.dumps({**st, "ft_chats": sorted(set((st.get("ft_chats") or []) + [cid]))}))
+    _store.update({"ft_chats": sorted(set((st.get("ft_chats") or []) + [cid]))})
     await c.message.edit_text("✅ Запомнил чат Floratrack — машины из него буду закрывать как «прибыл» сами.")
     await c.answer()
     for text, sent in _FT_PENDING.pop(cid, []):

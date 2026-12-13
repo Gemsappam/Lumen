@@ -9,6 +9,7 @@ settings.json: auto_op = {MAWB key: "tk" | "full"}; auto_op_seeded — on the fi
 marked as sent (no flood of old MAWBs)."""
 import json
 from collections import defaultdict
+from . import store as _store
 
 RANK = {None: 0, "tk": 1, "full": 2}
 
@@ -67,10 +68,11 @@ async def run(bot, people: list[int]):
     from .lastmile import WAREHOUSE
     st = _settings()
     sent = dict(st.get("auto_op") or {})
-    now = stages()
+    import asyncio
+    now = await asyncio.to_thread(stages)
     if not st.get("auto_op_seeded"):
         sent.update({k: v[0] for k, v in now.items()})
-        SETTINGS.write_text(json.dumps({**_settings(), "auto_op": sent, "auto_op_seeded": True}, ensure_ascii=False))
+        _store.update({"auto_op": sent, "auto_op_seeded": True})
         mark_dirty()
         return 0
     n = 0
@@ -78,7 +80,7 @@ async def run(bot, people: list[int]):
         if RANK[stage] <= RANK.get(sent.get(k), 0):
             continue
         try:
-            data, fname, _unpaid = awb_operator_xlsx(awb)
+            data, fname, _unpaid = await asyncio.to_thread(awb_operator_xlsx, awb)
         except Exception as e:
             print("[lumen] autosend", awb, e, flush=True)
             continue
@@ -96,6 +98,6 @@ async def run(bot, people: list[int]):
                 pass
         sent[k] = stage
         n += 1
-        SETTINGS.write_text(json.dumps({**_settings(), "auto_op": sent}, ensure_ascii=False))
+        _store.update({"auto_op": sent})
         mark_dirty()
     return n

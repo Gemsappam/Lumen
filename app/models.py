@@ -142,7 +142,21 @@ class AwbWeights(SQLModel, table=True):
     source_file: Optional[str] = None
 
 
-engine = create_engine(DB_URL, connect_args={"check_same_thread": False})
+engine = create_engine(DB_URL, connect_args={"check_same_thread": False, "timeout": 15})
+
+
+from sqlalchemy import event as _sa_event
+
+
+@_sa_event.listens_for(engine, "connect")
+def _sqlite_pragmas(dbapi_con, _rec):
+    """WAL: readers never block the writer (bot loop, FastAPI threads and the backup read at the same time);
+    busy_timeout: a writer waits up to 15 s instead of failing with «database is locked»."""
+    cur = dbapi_con.cursor()
+    cur.execute("PRAGMA journal_mode=WAL")
+    cur.execute("PRAGMA busy_timeout=15000")
+    cur.execute("PRAGMA synchronous=NORMAL")
+    cur.close()
 
 
 class AutoLog(SQLModel, table=True):

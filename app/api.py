@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import re
 import hmac
@@ -18,6 +19,7 @@ from . import ai, excel
 from .calc import compute, norm_awb, rate_of
 from .config import ALLOWED_IDS, BOT_TOKEN, DATA_DIR, DEV_NO_AUTH, MASTER_XLSX
 from .models import AwbWeights, Farm, Invoice, Line, Logistics, TopUp, session
+from . import store as _store
 
 router = APIRouter(prefix="/api")
 BOT = None  # set by main.py so export can send the file into the chat
@@ -217,18 +219,15 @@ def _kg_for(s, farm: str, farm_kg: dict):
 
 
 # ---------- active top-up (where documents from the chat go) -------------------------------
-SETTINGS = DATA_DIR / "settings.json"
+SETTINGS = _store.SAFE          # locked + atomic writes (see store.py); prefer _store.update({...})
 
 
 def _settings() -> dict:
-    try:
-        return json.loads(SETTINGS.read_text())
-    except (FileNotFoundError, ValueError):
-        return {}
+    return _store.read()
 
 
 def set_active_topup(tid: int):
-    SETTINGS.write_text(json.dumps({**_settings(), "active_topup": tid}))
+    _store.update({"active_topup": tid})
     from .backup import mark_dirty
     mark_dirty()
 
@@ -580,13 +579,14 @@ def merge_invoices(keep_id: int, drop_id: int, uid: int = 0) -> tuple[str, str |
         key = norm_awb(a.awb) if (a.awb and resend) else None
         txt = (f"🔗 Объединил: {a.farm} № {a.invoice_no} — теперь один инвойс на "
                + f"${a.invoice_total_usd or 0:,.2f}".replace(",", " "))
-    st = _settings()
-    for k in ("extra_freight", "split_groups"):
-        m = st.get(k) or {}
-        if str(drop_id) in m:
-            m.pop(str(drop_id))
-            st[k] = m
-    SETTINGS.write_text(json.dumps(st, ensure_ascii=False))
+    with _store._LOCK:
+        st = _settings()
+        for k in ("extra_freight", "split_groups"):
+            m = st.get(k) or {}
+            if str(drop_id) in m:
+                m.pop(str(drop_id))
+                st[k] = m
+        _store.write(st)
     from .backup import mark_dirty
     mark_dirty()
     return txt, key
@@ -1262,7 +1262,7 @@ def delete_topup(tid: int, uid: int = Depends(writer)):
             s.delete(t)
         s.commit()
     if _settings().get("active_topup") == tid:
-        SETTINGS.write_text(json.dumps({**_settings(), "active_topup": None}))   # falls back to the newest
+        _store.update({"active_topup": None})   # falls back to the newest
     return {"ok": True}
 
 
@@ -1423,7 +1423,7 @@ async def split_invoice(inv_id: int, body: SplitIn, uid: int = Depends(writer)):
         raise HTTPException(400, f"В разбивке MAWB {awb} нет кг фермы {farm} — сначала загрузи разбивку этого MAWB")
     ex = dict(_settings().get("extra_freight") or {})
     ex[str(inv_id)] = {**(ex.get(str(inv_id)) or {}), k: float(kg)}
-    SETTINGS.write_text(json.dumps({**_settings(), "extra_freight": ex}, ensure_ascii=False))
+    _store.update({"extra_freight": ex})
     with session() as s:
         inv = s.get(Invoice, inv_id)
         inv.note = ((inv.note or "") + f" · часть коробок прилетела MAWB {awb} ({kg:g} кг) — логистика с обоих рейсов").strip(" ·")
@@ -1547,7 +1547,7 @@ def set_marking(body: MarkingIn, uid: int = Depends(writer)):
     m = body.marking.strip().upper()
     if not m:
         raise HTTPException(400, "пустая маркировка")
-    SETTINGS.write_text(json.dumps({**_settings(), "marking": m}))
+    _store.update({"marking": m})
     from .backup import mark_dirty
     mark_dirty()
     return {"marking": m}
@@ -2345,6 +2345,9 @@ def _ledger_sheet(path):
     wb.save(path)
 
 
+_EXPORT_LOCK = __import__("threading").Lock()
+
+
 async def export_topups(ids: list[int], uid: int, caption: str, audience: str = "owner", only: bool = False,
                         nag: bool = False):
     """Rebuild sheets and send ONE file.
@@ -2353,47 +2356,54 @@ async def export_topups(ids: list[int], uid: int, caption: str, audience: str = 
     operator: a separate file with plain numbers — no «Пополнения», no ТК share columns."""
     from aiogram.types import FSInputFile
     from openpyxl import load_workbook
-    names = []
-    with session() as s:
-        tops, invs, lines, logs = _all(s)
-        kg, bd = _awb_kg(s), _awb_breakdown(s)
-        tmap = {t.id: t for t in tops}
-        # master always gets the fresh formulas version
-        tmp = DATA_DIR / "export_multi.xlsx"
-        if MASTER_XLSX.exists():
-            shutil.copy(MASTER_XLSX, tmp)
-        else:
-            tmp.unlink(missing_ok=True)
-        for tid in ids:
-            t = s.get(TopUp, tid)
-            if not t:
-                continue
-            name, _ = excel.build(tmp, t, tops, invs, lines, logs, awb_kg=kg, awb_breakdown=bd)
-            names.append(name)
-            s.add(t)
-        s.commit()
-        _ledger_sheet(tmp)
-        shutil.copy(tmp, MASTER_XLSX)
-        out = tmp
-        if audience == "operator":
-            out = DATA_DIR / f"export_operator_{uuid.uuid4().hex[:6]}.xlsx"
-            out.unlink(missing_ok=True)
-            for tid in ids:
-                if tid in tmap:
+    tmp = DATA_DIR / "export_multi.xlsx"
+
+    def _build():                              # heavy openpyxl work: in a thread, one export at a time
+        names = []
+        with _EXPORT_LOCK:
+            with session() as s:
+                tops, invs, lines, logs = _all(s)
+                kg, bd = _awb_kg(s), _awb_breakdown(s)
+                tmap = {t.id: t for t in tops}
+                # master always gets the fresh formulas version
+                tmp = DATA_DIR / "export_multi.xlsx"
+                if MASTER_XLSX.exists():
+                    shutil.copy(MASTER_XLSX, tmp)
+                else:
+                    tmp.unlink(missing_ok=True)
+                for tid in ids:
                     t = s.get(TopUp, tid)
-                    sheet = t.sheet_name
-                    excel.build(out, t, tops, invs, lines, logs, awb_kg=kg, awb_breakdown=bd, operator=True)
-                    t.sheet_name = sheet               # don't let the operator copy rename the master sheet
+                    if not t:
+                        continue
+                    name, _ = excel.build(tmp, t, tops, invs, lines, logs, awb_kg=kg, awb_breakdown=bd)
+                    names.append(name)
                     s.add(t)
-            s.commit()
-        elif only:
-            out = DATA_DIR / f"export_only_{uuid.uuid4().hex[:6]}.xlsx"
-            wb = load_workbook(tmp)
-            keep = set(names) | {"Пополнения", "Расчёты с фермами"}
-            for n in list(wb.sheetnames):
-                if n not in keep:
-                    del wb[n]
-            wb.save(out)
+                s.commit()
+                _ledger_sheet(tmp)
+                shutil.copy(tmp, MASTER_XLSX)
+                out = tmp
+                if audience == "operator":
+                    out = DATA_DIR / f"export_operator_{uuid.uuid4().hex[:6]}.xlsx"
+                    out.unlink(missing_ok=True)
+                    for tid in ids:
+                        if tid in tmap:
+                            t = s.get(TopUp, tid)
+                            sheet = t.sheet_name
+                            excel.build(out, t, tops, invs, lines, logs, awb_kg=kg, awb_breakdown=bd, operator=True)
+                            t.sheet_name = sheet               # don't let the operator copy rename the master sheet
+                            s.add(t)
+                    s.commit()
+                elif only:
+                    out = DATA_DIR / f"export_only_{uuid.uuid4().hex[:6]}.xlsx"
+                    wb = load_workbook(tmp)
+                    keep = set(names) | {"Пополнения", "Расчёты с фермами"}
+                    for n in list(wb.sheetnames):
+                        if n not in keep:
+                            del wb[n]
+                    wb.save(out)
+        return names, out
+
+    names, out = await asyncio.to_thread(_build)
     if BOT and names:
         fname = f"учет_{names[0].replace('Пополнение ', '')}.xlsx" if len(names) == 1 else "учет.xlsx"
         if audience == "operator":
@@ -2785,7 +2795,7 @@ def mark_picked(awb: str, picked: bool = True) -> list[str]:
         pk[k] = datetime_now_str()
     else:
         pk.pop(k, None)
-    SETTINGS.write_text(json.dumps({**st, "picked": pk}, ensure_ascii=False))
+    _store.update({"picked": pk})
     from .backup import mark_dirty
     mark_dirty()
     with session() as s:
@@ -2879,7 +2889,7 @@ def seed_picked():
         arr = [_dt(re.sub(r"\s*\(.*\)$", "", i.arrived_at or "")) for i in invs]
         if not all(arr) or datetime.now() - max(arr) > timedelta(days=2):
             pk[k] = "до учёта"
-    SETTINGS.write_text(json.dumps({**_settings(), "picked": pk, "picked_seeded": True}, ensure_ascii=False))
+    _store.update({"picked": pk, "picked_seeded": True})
 
 
 @router.get("/lastmile")

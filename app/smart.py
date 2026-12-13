@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta
 from sqlmodel import select
 
 from .models import Invoice, Logistics, session
+from . import store as _store
 
 DAILY_CAP = 15
 PENDING: dict = {}      # token -> action dict (freight credit waiting for the button)
@@ -38,7 +39,7 @@ def allowed() -> bool:
     n = day.get("n", 0) if day.get("date") == today else 0
     if n >= DAILY_CAP:
         return False
-    SETTINGS.write_text(json.dumps({**st, "smart_day": {"date": today, "n": n + 1}}, ensure_ascii=False))
+    _store.update({"smart_day": {"date": today, "n": n + 1}})
     return True
 
 

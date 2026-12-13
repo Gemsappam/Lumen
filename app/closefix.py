@@ -4,6 +4,7 @@ Each block runs once (flag in settings) and only adds what is missing — re-run
 """
 import json
 from sqlmodel import select
+from . import store as _store
 
 # Expolanka air-freight invoices (Kenya), from the PDFs sent 13.12
 EXPOLANKA = [
@@ -104,7 +105,7 @@ def _flag(name: str) -> bool:
 
 def _set_flag(name: str):
     from .api import _settings, SETTINGS
-    SETTINGS.write_text(json.dumps({**_settings(), name: True}, ensure_ascii=False))
+    _store.update({name: True})
 
 
 def add_expolanka():
@@ -195,7 +196,7 @@ def pay_farms():
             s.add(inv)
             done.add(key)
         s.commit()
-    SETTINGS.write_text(json.dumps({**_settings(), "close_farms_done": sorted(done)}, ensure_ascii=False))
+    _store.update({"close_farms_done": sorted(done)})
 
 
 def kikwetu_credit_524():
@@ -216,7 +217,7 @@ def kikwetu_credit_524():
         inv.note = ((inv.note or "") + " · credit note 524 (07.12) −$765: рекламация, поставка обнулена, деньги ушли на 24533/24610").strip(" ·")
         s.add(inv)
         s.commit()
-    SETTINGS.write_text(json.dumps({**_settings(), "fix_kikwetu_cn524": True}, ensure_ascii=False))
+    _store.update({"fix_kikwetu_cn524": True})
 
 
 def add_rosas_10309():
@@ -263,7 +264,7 @@ def nikita_6491_credit():
         inv.note = ((inv.note or "") + " · credit note −$53.75 (рекламация): $496 → $442.25, цены строк уменьшены пропорционально").strip(" ·")
         s.add(inv)
         s.commit()
-    SETTINGS.write_text(json.dumps({**_settings(), "fix_nikita_6491_cn": True}, ensure_ascii=False))
+    _store.update({"fix_nikita_6491_cn": True})
 
 
 # BiFlorica statement 13.12: deposits the bot hasn't seen. The importer would put each on the latest top-up before
@@ -301,7 +302,7 @@ def broker_refund_oct():
         return
     bo = dict(st.get("broker_opening") or {"usd": 0, "rate": None})
     bo["usd"] = round((bo.get("usd") or 0) + 116.416, 3)
-    SETTINGS.write_text(json.dumps({**st, "broker_opening": bo, "fix_broker_refund_oct": True}, ensure_ascii=False))
+    _store.update({"broker_opening": bo, "fix_broker_refund_oct": True})
 
 
 # Floratrack report 13.12: the 7 truck lines the bot didn't have (₽ at the rate of the «Баланс» payments, as the importer
@@ -387,7 +388,7 @@ def arrivals_by_floratrack():
             s.add(i)
             picked.setdefault(k, "до учёта")
         s.commit()
-    SETTINGS.write_text(json.dumps({**_settings(), "picked": picked}, ensure_ascii=False))
+    _store.update({"picked": picked})
 
 
 def drop_fake_broker_farm():
