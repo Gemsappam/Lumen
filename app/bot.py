@@ -98,6 +98,7 @@ COMMANDS = [
     ("log", "что бот поменял сам"),
     ("mark", "маркировка по умолчанию"),
     ("excel", "выгрузка учёта в Excel"),
+    ("cards", "карточки открытых рейсов: что есть, чего нет"),
 ]
 ADMIN_COMMANDS = [
     ("status", "состояние бота"),
@@ -2976,6 +2977,48 @@ async def _send_awb_files(uid: int, awb: str):
                                    f"предварительные (≈ по курсу последнего пополнения)" if unpaid else ""))
     except Exception as e:
         await bot.send_message(uid, f"Учёт в формате оператора: {getattr(e, 'detail', e)}")
+
+
+def _card_kb(c: dict):
+    return _kb([[("📊 Файл", f"awbx:{re.sub(r'[^0-9]', '', c['awb'])}"), ("🔄 Обновить", f"card:{c['key']}")]])
+
+
+@dp.message(pv, wr, Command("cards"))
+async def cards_cmd(m: Message):
+    """One status card per open MAWB (read-only)."""
+    from . import cards
+    note = await m.answer("Собираю карточки рейсов…")
+    try:
+        cs, no_awb = await asyncio.to_thread(cards.mawb_cards)
+    except Exception as e:
+        await note.edit_text(f"Не получилось: {e}")
+        return
+    try:
+        await note.delete()
+    except Exception:
+        pass
+    if not cs:
+        await m.answer("Открытых рейсов нет.")
+    for c in cs:
+        await m.answer(cards.card_text(c), reply_markup=_card_kb(c))
+    await m.answer(f"Открытых рейсов: {len(cs)} · закрыто из них (ждут 7 дней): {sum(1 for c in cs if c['closed'])}\n"
+                   f"Без рейса: {no_awb} инвойсов")
+
+
+@dp.callback_query(F.data.startswith("card:"), wr)
+async def card_refresh_cb(c: CallbackQuery):
+    from . import cards
+    key = c.data.split(":", 1)[1]
+    await c.answer("Обновляю…")
+    cs, _ = await asyncio.to_thread(cards.mawb_cards)
+    card = next((x for x in cs if x["key"] == key), None)
+    if not card:
+        await c.message.edit_text(c.message.text + "\n\n✅ Рейс больше не в пути — закрыт.")
+        return
+    try:
+        await c.message.edit_text(cards.card_text(card), reply_markup=_card_kb(card))
+    except Exception:
+        pass                                   # text unchanged
 
 
 @dp.message(pv, wr, Command("awb"))

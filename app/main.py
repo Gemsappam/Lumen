@@ -787,7 +787,7 @@ async def lifespan(app):
             print(f"[lumen] backup on shutdown failed: {e}", flush=True)
 
 
-VERSION = "2026-12-13w · надёжность: листы kenya_bd — правка по одному листу на свежих данных (без копий), бэкап блокируется при битых settings"
+VERSION = "2026-12-15b · American: инвойс 030534 на 9064 + оплаты по чекам Bancolombia (долг $690.20)"
 
 
 async def _once_recalc_true_rate():

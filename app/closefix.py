@@ -90,11 +90,13 @@ FARM_PAID = [
     ("La Conejera", "FE062539", "03.12.2026", 303.0, None),
     ("La Conejera", "FE062727/FE062728", "03.12.2026", 303.0, None),
     ("La Conejera", "FE062932 / FE062931", "03.12.2026", 307.60, None),
-    ("American Flowers", "030723", "15.11.2026", 236.85, None),
-    ("American Flowers", "030850", "15.11.2026", 236.85, None),
-    ("American Flowers", "031127", "22.11.2026", 236.85, None),
-    ("American Flowers", "031252", "03.12.2026", 236.85, None),
-    ("American Flowers", "031409", "03.12.2026", 236.85, None),
+    # American by the Bancolombia receipts (15.12), applied oldest-first as the farm does:
+    # 16.11 COP 1 551 030 = $467.60 -> 030534 (27.10, $233.80) + 030723 ($231, +$2.80 over);
+    # 07.12 COP 1 627 626 = $462 (= Bybit 473.70 USDT of 08.12) -> 030850 + 031127. 031252, 031409, 031552 NOT paid.
+    ("American Flowers", "030534", "15.11.2026", 239.71, None),
+    ("American Flowers", "030723", "15.11.2026", 239.71, 233.80),
+    ("American Flowers", "030850", "03.12.2026", 236.85, None),
+    ("American Flowers", "031127", "03.12.2026", 236.85, None),
 ]
 
 
@@ -430,8 +432,68 @@ def meral_kg_0113():
         s.commit()
 
 
+def add_american_030534():
+    """American 030534 (27.10, MAWB 543-18689064, HAWB CEVB2319693, 10 boxes, 350 st, $233.80) — the shipment was
+    marked «инвойса не будет» by mistake, so Floratrack's 55 kg on 9064 had no owner. Add it and un-skip the farm."""
+    from .models import Invoice, Line, session
+    from . import kbreak
+    with session() as s:
+        if any((i.invoice_no or "").strip() == "030534" for i in
+               s.exec(select(Invoice).where(Invoice.farm == "American Flowers")).all()):
+            return
+        sib = next((i for i in s.exec(select(Invoice)).all() if (i.awb or "").replace("-", "") == "54318689064"), None)
+        inv = Invoice(topup_id=0, farm="American Flowers", country="Колумбия", client_code="LUMEN", invoice_no="030534",
+                      invoice_date="27.10.2026", awb="543-18689064", hawb="CEVB2319693", weight_kg=55.0,
+                      invoice_total_usd=233.80, est_usd=233.80, usd_paid=0, paid=False, paid_date="", alloc_mode="value",
+                      packing_sent=True, client_done=True, arrived_at=sib.arrived_at if sib else None,
+                      eta=sib.eta if sib else None, truck=sib.truck if sib else None,
+                      note="инвойс 030534 внесён через чат 15.12 (раньше по ошибке стояло «инвойса не будет»)")
+        s.add(inv); s.flush()
+        for name, boxes, stems, price in (
+                ("Hydrangea Dark Blue", 1, 6, 0.66), ("Hydrangea Green Natural", None, 11, 0.66),
+                ("Hydrangea Magenta", None, 6, 0.66), ("Hydrangea Red", None, 6, 0.66), ("Hydrangea Green Lemon", None, 6, 0.66),
+                ("Hydrangea Blue", 2, 23, 0.66), ("Hydrangea Light Pink", None, 62, 0.66), ("Hydrangea Baby Blue", None, 51, 0.66),
+                ("Hydrangea White", 5, 66, 0.66), ("Hydrangea Light Blue", None, 12, 0.66), ("Hydrangea Lavender", None, 10, 0.66),
+                ("Hydrangea Pink", None, 21, 0.66), ("Hydrangea Blue-White-Pink", 2, 70, 0.70)):
+            s.add(Line(invoice_id=inv.id, name=name, boxes=boxes, stems=stems, price_usd=price))
+        s.commit()
+    with _store.edit() as d:
+        sh = d.get("kenya_bd", {}).get("54318689064")
+        if sh is not None:
+            sh["skip"] = [f for f in sh.get("skip") or [] if f != "American Flowers"]
+
+
+def american_receipts_1215():
+    """Bring American Oct 27 – Dec 08 to the receipts (target state, safe to re-apply; supersedes the 13.12 guess)."""
+    from .models import Invoice, TopUp, session
+    from .api import _settings, rate_of
+    if _settings().get("fix_american_1215b"):
+        return
+    want = {"030534": ("15.11.2026", 239.71, None, "16.11.2026"), "030723": ("15.11.2026", 239.71, 233.80, "16.11.2026"),
+            "030850": ("03.12.2026", 236.85, None, "07.12.2026"), "031127": ("03.12.2026", 236.85, None, "07.12.2026")}
+    unpaid = {"031252", "031409", "031552"}
+    with session() as s:
+        tops = {t.date: t for t in s.exec(select(TopUp)).all()}
+        for i in s.exec(select(Invoice).where(Invoice.farm == "American Flowers")).all():
+            no = (i.invoice_no or "").strip()
+            if no in unpaid:
+                if i.topup_id:
+                    i.topup_id, i.paid, i.usd_paid, i.farm_usd, i.paid_date, i.rub_paid_override = 0, False, 0.0, None, "", None
+                    i.note = ((i.note or "") + " · 15.12: НЕ оплачен (по чекам Bancolombia)").strip(" ·")
+                    s.add(i)
+            elif no in want and want[no][0] in tops:
+                d, u, fu, pd = want[no]
+                t = tops[d]
+                i.topup_id, i.paid, i.usd_paid, i.farm_usd, i.paid_date = t.id, True, u, fu, pd
+                i.rub_paid_override = round(u * rate_of(t))
+                i.note = ((i.note or "") + f" · 15.12: по чеку Bancolombia {pd}").strip(" ·")
+                s.add(i)
+        s.commit()
+    _store.update(fix_american_1215b=True)
+
+
 def run():
-    for f in (add_expolanka, pay_expolanka, kikwetu_credit_524, add_rosas_10309, nikita_6491_credit, pay_farms, broker_deposits, broker_refund_oct, drop_standing_locks, floratrack_rows, broker_buys_0812, arrivals_by_floratrack, drop_fake_broker_farm, fix_swapped_dates, meral_kg_0113):
+    for f in (add_expolanka, pay_expolanka, kikwetu_credit_524, add_rosas_10309, nikita_6491_credit, add_american_030534, pay_farms, broker_deposits, broker_refund_oct, drop_standing_locks, floratrack_rows, broker_buys_0812, arrivals_by_floratrack, drop_fake_broker_farm, fix_swapped_dates, meral_kg_0113, american_receipts_1215):
         try:
             f()
         except Exception as e:
