@@ -492,8 +492,30 @@ def american_receipts_1215():
     _store.update(fix_american_1215b=True)
 
 
+def pay_american_1612():
+    """Arman 19.12: the two November American deliveries still open (031252 on 9473, 031409 on 9230) were paid
+    together — 473 USDT from the 16.12 top-up ($728.95). Their keys are in close_farms_done from the 13.12 guess
+    (later undone by the receipts), so pay_farms would skip them: own one-shot."""
+    from .models import Invoice, TopUp, session
+    from .api import _settings, rate_of
+    if _settings().get("fix_american_1612"):
+        return
+    with session() as s:
+        t = next((x for x in s.exec(select(TopUp)).all() if x.date == "16.12.2026"), None)
+        if not t:
+            return
+        for i in s.exec(select(Invoice).where(Invoice.farm == "American Flowers")).all():
+            if (i.invoice_no or "").strip() in ("031252", "031409") and not i.topup_id:
+                i.topup_id, i.paid, i.usd_paid, i.farm_usd, i.paid_date = t.id, True, 236.50, None, "16.12.2026"
+                i.rub_paid_override = round(236.50 * rate_of(t))
+                i.note = ((i.note or "") + " · оплачен 16.12 вместе с соседним: 473 USDT за два (со слов Армана 19.12)").strip(" ·")
+                s.add(i)
+        s.commit()
+    _store.update(fix_american_1612=True)
+
+
 def run():
-    for f in (add_expolanka, pay_expolanka, kikwetu_credit_524, add_rosas_10309, nikita_6491_credit, add_american_030534, pay_farms, broker_deposits, broker_refund_oct, drop_standing_locks, floratrack_rows, broker_buys_0812, arrivals_by_floratrack, drop_fake_broker_farm, fix_swapped_dates, meral_kg_0113, american_receipts_1215):
+    for f in (add_expolanka, pay_expolanka, kikwetu_credit_524, add_rosas_10309, nikita_6491_credit, add_american_030534, pay_farms, broker_deposits, broker_refund_oct, drop_standing_locks, floratrack_rows, broker_buys_0812, arrivals_by_floratrack, drop_fake_broker_farm, fix_swapped_dates, meral_kg_0113, american_receipts_1215, pay_american_1612):
         try:
             f()
         except Exception as e:
