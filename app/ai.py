@@ -119,11 +119,16 @@ DOMAIN = """Ты — бухгалтер-логист оптовой компан
   rows: shipper (как в документе), boxes = PCS (штук коробок), weight (кг, если есть), hawb (номер HAWB строки).
 - Скрин покупки валюты («Покупка 1 732,5887 USDT за 152 000,01 RUB», «Запрос на вывод средств, Сумма ...»)
   — это пополнение: doc_type=topup_receipt, заполни topup (rub, usd_bought, usd_withdrawn, order_no = номер заявки).
+  Пополнение ВСЕГДА с рублями. Нет рублей на скрине — это не пополнение (см. оплаты ниже).
   Числа в русском формате: пробел — разделитель тысяч, запятая — десятичная.
 - Скрин ОПЛАТЫ ферме: Bybit P2P «Sell USDT/USD» (Order No., Total Quantity … USDT, Amount … USD, Payment Method
   банк) или чек банковского перевода ферме — doc_type=farm_payment, заполни payment (order_no, date, usdt = сколько
   USDT ушло, usd = сколько $ получила ферма, method, recipient = владелец счёта/получатель, если виден). farm — если
   получатель узнаётся среди известных плантаций. Это НЕ пополнение (там мы ПОКУПАЕМ USDT за рубли).
+- Bybit «Withdrawal Details» (Quantity … USDT, Sent/Completed, Chain Type TRC20/BEP20…, Withdrawal Address,
+  Transaction Hash) — вывод USDT на чужой кошелёк = ОПЛАТА ферме/брокеру крипто-кошельком, тоже doc_type=farm_payment:
+  usdt = Quantity, fee = Fees, usd = Quantity (получатель получает USDT 1:1), order_no = первые 16 знаков Transaction Hash,
+  date = Time (ДД.ММ.ГГГГ), method = «USDT » + сеть, recipient = Withdrawal Address. Рублей тут нет — это не пополнение.
 - Документ, где только вес/коробки по плантациям на один MAWB (манифест, weight list, разбивка) —
   doc_type=kg_breakdown: заполни awb и per_farm_kg, lines оставь пустым.
 - Расходы на московской стороне (таможня, склад, доставка) — leg=msk.
@@ -207,6 +212,7 @@ PARSE_TOOL = {
                 "order_no": {"type": ["string", "null"], "description": "Bybit Order No. / receipt number"},
                 "date": {"type": ["string", "null"], "description": "DD.MM.YYYY of the payment, if shown"},
                 "usdt": {"type": ["number", "null"], "description": "USDT that left (Total Quantity)"},
+                "fee": {"type": ["number", "null"], "description": "network / withdrawal fee in USDT, if shown"},
                 "usd": {"type": ["number", "null"], "description": "USD the farm received (Amount)"},
                 "method": {"type": ["string", "null"], "description": "payment method / bank"},
                 "recipient": {"type": ["string", "null"], "description": "account holder / beneficiary name, if shown"},

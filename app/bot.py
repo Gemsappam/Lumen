@@ -937,8 +937,15 @@ async def _parse_and_reply_inner(m: Message, data: bytes, mime: str, holder: dic
         await _consolidation(m, cons.get("awb") or "", country, rows, eta)
         return
 
+    tp = out.get("topup") or {}
+    if out.get("doc_type") == "topup_receipt" and not tp.get("rub") and (tp.get("usd_withdrawn") or tp.get("usd_bought")) \
+            and not re.search(r"\d[\d\s.,]*\s*(?:₽|руб|р\b)", m.caption or "", re.I):
+        # no rubles at all = USDT sent out (Bybit «Withdrawal Details»): that's a payment, not a top-up
+        out = {**out, "doc_type": "farm_payment",
+               "payment": {"usdt": tp.get("usd_withdrawn") or tp.get("usd_bought"), "order_no": tp.get("order_no"),
+                           "method": "USDT"}}
     if out.get("doc_type") == "topup_receipt":
-        await note.edit_text(_register_topup(out.get("topup") or {}, m.caption or ""))
+        await note.edit_text(_register_topup(tp, m.caption or ""))
         return
 
     if out.get("doc_type") == "farm_payment":
@@ -2714,6 +2721,8 @@ async def _payshot_offer(uid: int, out: dict, note):
         await _send(uid, f"✅ Ордер {pay.get('order_no')} уже записан раньше — ничего не делаю.", None, note)
         return
     usd = pay.get("usd") or usdt
+    if pay.get("fee"):                        # on-chain withdrawal: the fee is our cost too, the farm gets the quantity
+        usdt = round(float(usdt) + float(pay["fee"]), 2)
     farm = payshot._farm_for(pay.get("recipient") or "", out.get("farm") or "")
     cands = payshot.candidates(usd, farm)
     when = payshot._d(pay.get("date") or "")
