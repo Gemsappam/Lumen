@@ -149,9 +149,11 @@ def _num(v) -> float:
 
 
 def box_kg(b: dict) -> float:
-    """Chargeable kg of one box: volume weight when the shipment is charged by volume, else gross."""
+    """Kg of one box for the split: the ACTUAL (gross) weight. Logiztik's «shipmentMeasureVolume» flag is about
+    their own measuring, not about how the AWB was billed: LOG-01345547 / 0181 had volume 59.0 but TOTAL AWB 52 =
+    actual 52.02. Both columns are kept (act / vol) and the one matching the AWB / Floratrack weight wins later."""
     g, v = _num(b.get("grossWeight")), _num(b.get("volumeWeight"))
-    return v if b.get("shipmentMeasureVolume") and v else (g or v)
+    return g or v
 
 
 def farm_rows(boxes: list[dict]) -> list[dict]:
@@ -159,9 +161,12 @@ def farm_rows(boxes: list[dict]) -> list[dict]:
     for b in boxes:
         name = (b.get("exporterName") or b.get("exporterCode") or "?").strip()
         r = rows.setdefault(name, {"farm_raw": name, "code": (b.get("exporterCode") or "").strip(), "packs": 0,
-                                   "kg": 0.0, "hawb": None, "sizes": {}, "received": 0, "price": 0.0})
+                                   "kg": 0.0, "act": 0.0, "vol": 0.0, "hawb": None, "sizes": {}, "received": 0,
+                                   "price": 0.0})
         r["packs"] += 1
         r["kg"] += box_kg(b)
+        r["act"] += _num(b.get("grossWeight"))
+        r["vol"] += _num(b.get("volumeWeight"))
         r["hawb"] = r["hawb"] or (b.get("hawb") or "").strip() or None
         sz = (b.get("boxSize") or "").strip().upper()
         if sz:
@@ -170,7 +175,7 @@ def farm_rows(boxes: list[dict]) -> list[dict]:
             r["received"] += 1
         r["price"] += _num(b.get("piecePrice"))
     for r in rows.values():
-        r["kg"] = round(r["kg"], 2)
+        r["kg"], r["act"], r["vol"] = round(r["kg"], 2), round(r["act"], 2), round(r["vol"], 2)
     return list(rows.values())
 
 

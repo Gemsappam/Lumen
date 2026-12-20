@@ -3821,6 +3821,17 @@ async def logiztik_sync(report_to: int | None = None) -> str:
         if fresh and k not in known and st.get("country") in ("Эквадор", "Колумбия"):
             known.add(k)
             found.append({"awb": st.get("awb") or k, "date": st.get("ts") or "", "country": st.get("country"), "origin": ""})
+    # Logiztik sheets made before both weight columns were kept: fetch their boxes once more and re-split
+    for k, st0 in kbreak._state().items():
+        if st0.get("src") == "logiztik" and not st0.get("lz_cols"):
+            try:
+                bx = await lz.barcodes(st0.get("awb") or k)
+            except Exception:
+                continue
+            if bx:
+                kbreak.remember_lz_cols(k, lz.farm_rows(bx))
+                for x in await asyncio.to_thread(kbreak.logiztik_recheck, k):
+                    lines.append("⚖️ " + x)
     for sh in found:
         try:
             boxes = await lz.barcodes(sh["awb"])
@@ -3867,6 +3878,9 @@ async def logiztik_sync(report_to: int | None = None) -> str:
                 eta = None
             await _consolidation(_LzMsg(report_to or (_money_people() or [0])[0]), awb, sh["country"], rows, eta)
             kbreak._patch(key, src="logiztik")
+            kbreak.remember_lz_cols(key, rows)
+            for x in await asyncio.to_thread(kbreak.logiztik_recheck, key):
+                lines.append("⚖️ " + x)
             lines.append(f"{awb}: {len(boxes)} кор. — внёс как консолидационный лист")
         seen[key] = len(boxes)
     _store.update({"logiztik_seen": seen})
@@ -3892,7 +3906,7 @@ async def logiztik_cmd(m: Message):
             if not boxes:
                 raise RuntimeError(f"по AWB {arg[1]} коробок нет. Ответ сервера: {lz.LAST_RAW or '(пусто)'}")
             txt = (f"🛰 AWB {arg[1]}: {len(boxes)} кор.\n" + "\n".join(
-                f"• {r['farm_raw']}: {r['packs']} кор. · {r['kg']:g} кг"
+                f"• {r['farm_raw']}: {r['packs']} кор. · факт {r['act']:g} кг / объём {r['vol']:g} кг"
                 + (f" · {', '.join(f'{k}×{v}' for k, v in r['sizes'].items())}" if r["sizes"] else "")
                 + (f" · HAWB {r['hawb']}" if r["hawb"] else "") + f" · принято {r['received']}/{r['packs']}"
                 for r in rows))

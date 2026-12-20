@@ -142,6 +142,57 @@ def store(data: bytes, info: dict, awb_key: str, farms: list[dict]):
     store_rows(awb_key, info["awb"] or awb_key, "Кения", farms, info.get("eta"))
 
 
+def remember_lz_cols(awb_key: str, rows: list):
+    """Logiztik boxes -> both weights per OUR farm name, kept on the sheet for logiztik_recheck."""
+    from .api import resolve_farm
+    from .models import session
+    cols = {}
+    with session() as s:
+        for r in rows:
+            f = resolve_farm(s, r.get("farm") or r["farm_raw"])
+            name = f.name if f else (r.get("farm") or r["farm_raw"])
+            c = cols.setdefault(name, {"act": 0.0, "vol": 0.0})
+            c["act"] = round(c["act"] + float(r.get("act") or 0), 2)
+            c["vol"] = round(c["vol"] + float(r.get("vol") or 0), 2)
+    if cols:
+        _patch(awb_key, lz_cols=cols)
+
+
+def logiztik_recheck(only: str | None = None) -> list[str]:
+    """Logiztik sheets: split by the weight column the AWB was really billed by. Target = Floratrack bill kg
+    (else the AWB weight Logiztik reported, else ACTUAL). Changes the farm kg only when the column differs."""
+    import json as _j
+    from .api import store_breakdown, norm_awb
+    from .models import session, Logistics, AwbWeights
+    from sqlmodel import select
+    done = []
+    sheets = _state()
+    with session() as s:
+        bills = {}
+        for lg in s.exec(select(Logistics)).all():
+            if lg.awb and lg.leg == "msk" and (lg.weight_kg or 0) > 0:
+                k = norm_awb(lg.awb)
+                bills[k] = bills.get(k, 0) + float(lg.weight_kg)
+        cur = {w.awb: _j.loads(w.farm_kg_json or "{}") for w in s.exec(select(AwbWeights)).all()}
+    for k, sh in sheets.items():
+        cols = sh.get("lz_cols")
+        if not cols or (only and k != only):
+            continue
+        ta = sum(c["act"] for c in cols.values())
+        tv = sum(c["vol"] for c in cols.values())
+        target = bills.get(k) or sh.get("lz_awb_kg")
+        use = "act" if not target or abs(ta - target) <= abs(tv - target) else "vol"
+        want = {f: round(c[use], 2) for f, c in cols.items() if c[use]}
+        have = cur.get(k) or {}
+        if all(abs((have.get(f) or 0) - v) < 0.05 for f, v in want.items()) and set(have) >= set(want):
+            continue
+        store_breakdown(sh.get("awb") or k, [{"farm": f, "kg": v} for f, v in want.items()])
+        _patch(k, lz_use=use, farms=[{**f, "kg": want.get(f.get("farm"), f.get("kg"))} for f in sh.get("farms", [])])
+        done.append(f"{sh.get('awb') or k}: кг по {'фактическому' if use == 'act' else 'объёмному'} весу "
+                    f"({ta if use == 'act' else tv:g} кг" + (f", счёт {target:g} кг)" if target else ")"))
+    return done
+
+
 def restore_missing_sheets() -> int:
     """After a server wipe the state survives (settings.json) but the sheet files didn't (older backups had no
     them): rebuild our «Детализация» sheet from the stored farms, so the packing gate isn't stuck forever."""
@@ -392,6 +443,10 @@ def reconcile() -> int:
     from sqlmodel import select
     from .models import AwbWeights, session
     from .api import resolve_farm, assign_awb_by_farms, _apply_farm_kg
+    try:
+        logiztik_recheck()               # weight column by the AWB / Floratrack bill (Logiztik sheets)
+    except Exception as e:
+        print(f"[lumen] logiztik_recheck: {e}", flush=True)
     st, changed, fixed = _state(), False, 0
     renames = []
     with session() as s:
