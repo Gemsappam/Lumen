@@ -90,7 +90,8 @@ COMMANDS = [
     ("lastmile", "доставка со склада ТК до Бауманской"),
     ("check", "проверка расчётов (перерасход, скачки >10%)"),
     ("arrivals", "поставки без отметки о прибытии"),
-    ("awb", "инвойсы по MAWB"),
+    ("awb", "файл оператора по MAWB"),
+    ("invoices", "оригиналы инвойсов по MAWB"),
     ("packing", "пакинг-листы"),
     ("boxes", "добавить пакинг-лист (коробки) к инвойсу"),
     ("skipped", "«инвойса не будет» — вернуть ферму"),
@@ -3052,6 +3053,101 @@ async def awb_pick_cb(c: CallbackQuery):
     await c.answer()
     d = c.data.split(":", 1)[1]
     await _send_awb_files(c.from_user.id, f"{d[:3]}-{d[3:]}")
+
+
+def _awb_invoice_docs(awb: str) -> tuple[list[str], list[tuple]]:
+    """Everything billed on a MAWB -> (summary lines, [(Upload, caption)]). Farm invoices point at their original
+    via source_file «up:N»; freight bills (Expolanka) are found by their invoice number in the upload."""
+    from .models import Invoice, Line, Logistics, TopUp, Upload
+    from .calc import norm_awb, invoice_total
+    key = norm_awb(awb)
+    lines, docs, used = [], [], set()
+    with session() as s:
+        tdate = {t.id: t.date for t in s.exec(select(TopUp)).all()}
+        ups = {u.id: u for u in s.exec(select(Upload)).all()}
+        invs = sorted((i for i in s.exec(select(Invoice)).all() if norm_awb(i.awb or "") == key),
+                      key=lambda i: (i.farm or "", i.invoice_no or ""))
+        logs = [l for l in s.exec(select(Logistics)).all() if norm_awb(l.awb or "") == key]
+        for i in invs:
+            tot = invoice_total(i, s.exec(select(Line).where(Line.invoice_id == i.id)).all())
+            paid = (f"✅ {i.paid_date or tdate.get(i.topup_id, '')}".strip() if i.topup_id
+                    else ("✅ брокер" if getattr(i, "via_broker", False) else "⏳ не оплачен"))
+            uid_ = None
+            m = re.match(r"up:(\d+)$", i.source_file or "")
+            if m and int(m.group(1)) in ups:
+                uid_ = int(m.group(1))
+            head = f"{i.farm} {i.invoice_no or ''}".strip() + f" · ${tot:,.2f} · {paid}".replace(",", " ")
+            lines.append(("📎 " if uid_ else "— ") + head + ("" if uid_ else " · файла нет"))
+            if uid_ and uid_ not in used:
+                used.add(uid_)
+                docs.append((ups[uid_], head))
+            elif uid_:                       # one file for two invoices (Nextwave: Agriflora + Massai)
+                docs = [(u, c if u.id != uid_ else c + "\n" + head) for u, c in docs]
+        for l in logs:
+            if l.leg != "air":
+                continue
+            no = (l.invoice_no or "").strip()
+            u = next((u for u in sorted(ups.values(), key=lambda x: -x.id)
+                      if no and u.kind == "freight_invoice" and (no in (u.filename or "") or no in (u.summary or ""))),
+                     None)
+            head = f"✈️ {l.provider or 'Фрахт'} {no} · ${(l.usd or 0):,.2f} · {'✅ ' + (l.paid_date or '') if l.paid else '⏳ не оплачен'}".replace(",", " ")
+            lines.append(("📎 " if u else "— ") + head + ("" if u else " · файла нет"))
+            if u and u.id not in used:
+                used.add(u.id)
+                docs.append((u, head))
+    return lines, docs
+
+
+async def _send_awb_invoices(uid: int, awb: str):
+    from aiogram.types import FSInputFile
+    lines, docs = await asyncio.to_thread(_awb_invoice_docs, awb)
+    if not lines:
+        await bot.send_message(uid, f"По MAWB {awb} инвойсов нет.")
+        return
+    await bot.send_message(uid, f"🧾 Инвойсы MAWB {awb}: {len(lines)}, файлов {len(docs)}\n\n" + "\n".join(lines)[:3800])
+    failed = []
+    for u, cap in docs:
+        try:
+            if u.tg_file_id:
+                if (u.mime or "").startswith("image/") and not u.filename:
+                    await bot.send_photo(uid, u.tg_file_id, caption=cap[:1000])
+                else:
+                    await bot.send_document(uid, u.tg_file_id, caption=cap[:1000])
+            elif u.local_path and (DATA_DIR / "files" / u.local_path).exists():
+                await bot.send_document(uid, FSInputFile(DATA_DIR / "files" / u.local_path, filename=u.filename),
+                                        caption=cap[:1000])
+            else:
+                failed.append(cap.split(" · ")[0])
+        except Exception as e:
+            failed.append(f"{cap.split(' · ')[0]} ({str(e)[:60]})")
+        await asyncio.sleep(0.3)             # Telegram: don't flood
+    if failed:
+        await bot.send_message(uid, "Не смог отправить: " + "; ".join(failed))
+
+
+@dp.message(pv, wr, Command("invoices", "inv"))
+async def awb_invoices_cmd(m: Message):
+    """/invoices 0353 — оригиналы всех инвойсов MAWB (фермы + фрахт) одной пачкой."""
+    awb = ai.find_mawb(m.text or "")
+    if not awb:
+        hits = _awb_by_tail(m.text or "")
+        if len(hits) == 1:
+            awb = hits[0]
+        elif hits:
+            await m.answer("Таких MAWB несколько — какой?",
+                           reply_markup=_kb([[(h, f"invx:{re.sub(r'[^0-9]', '', h)}")] for h in hits[:8]]))
+            return
+        else:
+            await m.answer("Не нашёл такой MAWB. Напиши последние 4 цифры (/invoices 0353) или весь номер.")
+            return
+    await _send_awb_invoices(m.from_user.id, awb)
+
+
+@dp.callback_query(F.data.startswith("invx:"), wr)
+async def awb_invoices_cb(c: CallbackQuery):
+    await c.answer()
+    d = c.data.split(":", 1)[1]
+    await _send_awb_invoices(c.from_user.id, f"{d[:3]}-{d[3:]}")
 
 
 @dp.message(pv, sysf, Command("notify_reset"))

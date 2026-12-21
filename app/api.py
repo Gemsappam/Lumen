@@ -942,6 +942,7 @@ def import_floratrack(data: bytes) -> dict:
     from . import floratrack as ft
     from .ai import find_mawb
     from .cbr import floratrack_rate
+    from datetime import datetime, timedelta
     rep = ft.parse(data, floratrack_rate())
     added = updated = 0
     matched, unmatched, ambiguous = [], [], []
@@ -963,8 +964,20 @@ def import_floratrack(data: bytes) -> dict:
             known.setdefault(k, {"countries": {"Кения"}, "kg": 0})
             known[k]["kg"] = known[k]["kg"] or kg
         want = {"import": "Кения", "ecuador": "Эквадор", "colombia": "Колумбия"}
+        first = {}                    # MAWB -> earliest invoice date: a truck can't be months before the flowers
+        for i in invs:
+            try:
+                d = datetime.strptime((i.invoice_date or "")[:10], "%d.%m.%Y")
+            except ValueError:
+                continue
+            k = norm_awb(i.awb)
+            if k and (k not in first or d < first[k]):
+                first[k] = d
         for ch in rep.charges:
             cands = [k for k in known if k.isdigit() and k.endswith(ch.last4)]
+            if ch.date:      # report keeps old trucks: 19.05 «…0353» is not December's 065-50230353
+                cd = datetime(ch.date.year, ch.date.month, ch.date.day)
+                cands = [k for k in cands if k not in first or cd >= first[k] - timedelta(days=60)]
             same = [k for k in cands if want[ch.kind] in known[k]["countries"] or not any(known[k]["countries"])]
             cands = same or cands
             if len(cands) > 1:   # prefer the one whose kg agrees

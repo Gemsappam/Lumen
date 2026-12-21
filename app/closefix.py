@@ -311,7 +311,7 @@ def broker_refund_oct():
 # computes them). Same ext_key as the importer -> forwarding the report later updates them instead of duplicating.
 FT_ROWS = [
     # awb, sheet, usd, rub, kg, paid date
-    ("369-11787182", "09,12-007", 337.04, 30121.60, 44.0, "09.11.2026"),
+    ("369-11787182", "09,12-007", 337.04, 30121.60, 44.0, "09.12.2026"),
     ("543-18689134", "25,11-820", 1492.47, 132383.49, 207.0, "26.11.2026"),
     ("074-48015343", "29.11-109", 1875.59, 166314.60, 513.0, "29.11.2026"),
     ("074-48015122", "30,11-978", 1546.61, 138288.45, 430.0, "30.11.2026"),
@@ -514,8 +514,58 @@ def pay_american_1612():
     _store.update(fix_american_1612=True)
 
 
+# Arman 21.12: MAWB 065-50230353 (Kenya) paid via Brian, from the 14.12 top-up (~$5 039 left). KES -> USDT at
+# Brian's rate: 14–15.12 129.5 (437 603 KES = 3 379.17 USDT, sent 3 380), 18.12 Tambuzi 129.9.
+# Expolanka and Zeeflora cost bill + 10% (as before). (farm, invoice, USDT spent, farm-$ or None, paid date)
+K0353 = [
+    ("Agriflora", "NW2026#048-IP", 329.45, None, "15.12.2026"),     # Nextwave 82 538 KES = 637.36 USDT,
+    ("Massai", "NW2026#048-IP", 307.91, None, "15.12.2026"),        #   split by invoice 327.42 / 306.02
+    ("Zeeflora", "20226", 873.49, None, "15.12.2026"),              # $794.08 + 10% (103 458 KES)
+    ("Kikwetu", "24610", 344.71, 314.45, "14.12.2026"),             # Gianjoy paybill 44 640 KES; balance $314.45
+    ("Tambuzi", "137053", 374.87, None, "18.12.2026"),              # 48 696 KES / 129.9
+]
+
+
+def pay_kenya_0353():
+    from .models import Invoice, Logistics, TopUp, session
+    from .api import _settings, rate_of
+    from .calc import norm_awb
+    if _settings().get("fix_kenya_0353"):
+        return
+    key = norm_awb("065-50230353")
+    with session() as s:
+        t = next((x for x in s.exec(select(TopUp)).all() if x.date == "14.12.2026"), None)
+        if not t:
+            return
+        invs = [i for i in s.exec(select(Invoice)).all() if norm_awb(i.awb or "") == key]
+        for farm, no, usd, fusd, d in K0353:
+            i = next((x for x in invs if x.farm == farm and (x.invoice_no or "").strip() == no), None)
+            if i and not i.topup_id:
+                i.topup_id, i.paid, i.usd_paid, i.farm_usd, i.paid_date = t.id, True, usd, fusd, d
+                i.rub_paid_override = round(usd * rate_of(t))
+                i.note = ((i.note or "") + " · оплачен через Brian (со слов Армана 21.12)").strip(" ·")
+                s.add(i)
+        for lg in s.exec(select(Logistics)).all():
+            if norm_awb(lg.awb or "") != key:
+                continue
+            if lg.leg == "air" and (lg.provider or "").lower() == "expolanka" and not lg.paid:
+                bill = lg.usd or 0
+                lg.usd = round(bill * 1.1, 2)
+                lg.rub, lg.paid, lg.topup_id, lg.paid_date = None, True, t.id, "14.12.2026"
+                lg.note = f"счёт ${bill:.2f} → оплачено ${lg.usd:.2f} с пополнения 14.12 (счёт + 10%), 206 967 KES через Brian"
+                s.add(lg)
+            if (lg.ext_key or "") == "ft:19,05-682:0353":   # a May truck of an old …0353 AWB, matched by 4 digits
+                s.delete(lg)
+        for lg in s.exec(select(Logistics)).all():
+            if (lg.ext_key or "") == "ft:09,12-007:7182" and lg.paid_date == "09.11.2026":
+                lg.paid_date = "09.12.2026"
+                s.add(lg)
+        s.commit()
+    _store.update(fix_kenya_0353=True)
+
+
 def run():
-    for f in (add_expolanka, pay_expolanka, kikwetu_credit_524, add_rosas_10309, nikita_6491_credit, add_american_030534, pay_farms, broker_deposits, broker_refund_oct, drop_standing_locks, floratrack_rows, broker_buys_0812, arrivals_by_floratrack, drop_fake_broker_farm, fix_swapped_dates, meral_kg_0113, american_receipts_1215, pay_american_1612):
+    for f in (add_expolanka, pay_expolanka, kikwetu_credit_524, add_rosas_10309, nikita_6491_credit, add_american_030534, pay_farms, broker_deposits, broker_refund_oct, drop_standing_locks, floratrack_rows, broker_buys_0812, arrivals_by_floratrack, drop_fake_broker_farm, fix_swapped_dates, meral_kg_0113, american_receipts_1215, pay_american_1612, pay_kenya_0353):
         try:
             f()
         except Exception as e:
