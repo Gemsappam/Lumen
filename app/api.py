@@ -601,8 +601,19 @@ def find_same_invoice(d: dict):
         f = resolve_farm(s, d.get("farm") or "")
         farm = f.name if f else (d.get("farm") or "")
         tdate = {t.id: t.date for t in s.exec(select(TopUp)).all()}
+        d_awb = norm_awb(d.get("awb") or "") if d.get("awb") else ""
         for i in s.exec(select(Invoice)).all():
             if i.farm == farm and re.sub(r"\D", "", i.invoice_no or "").lstrip("0") == no:
+                if d_awb and (i.awb or "").strip() and norm_awb(i.awb) != d_awb:
+                    continue          # farm reused an old number on a new shipment (Nextwave «#043» on 4096)
+                try:
+                    from datetime import datetime as _D
+                    gap = abs((_D.strptime((d.get("invoice_date") or "")[:10], "%d.%m.%Y")
+                               - _D.strptime((i.invoice_date or "")[:10], "%d.%m.%Y")).days)
+                    if gap > 21:
+                        continue      # same number, weeks apart -> not the same invoice
+                except ValueError:
+                    pass
                 where = f"пополнение {tdate[i.topup_id]}" if i.topup_id in tdate else ("в пути, не оплачен" if not i.via_broker else "брокер")
                 return {"id": i.id, "farm": i.farm, "invoice_no": i.invoice_no, "where": where}
     return None

@@ -564,8 +564,49 @@ def pay_kenya_0353():
     _store.update(fix_kenya_0353=True)
 
 
+def add_nextwave_052():
+    """Nextwave 16.12 (MAWB 065-50234096): the farm left «NW2026#043-IP» on the new invoice — same standing-order
+    lines as every week, so the bot took it for the old #043 (04.11) and booked nothing. The real number is #052
+    (file name, sequence after #051). Book it once; the original is upload 470."""
+    import json as _j
+    from .models import Invoice, Line, session
+    from .api import _settings
+    from .calc import norm_awb
+    if _settings().get("fix_nextwave_052"):
+        return
+    key = norm_awb("065-50234096")
+    with session() as s:
+        invs = s.exec(select(Invoice)).all()
+        if any(norm_awb(i.awb or "") == key and i.farm in ("Agriflora", "Massai") for i in invs):
+            _store.update(fix_nextwave_052=True)
+            return
+        tpl = {i.farm: i for i in invs if (i.invoice_no or "") == "NW2026#051-IP"}
+        rows = {
+            "Agriflora": [("Spray Rose Birdnest 60cm", 1, 220, 0.428), ("Spray Rose Birdnest 70cm", 1, 200, 0.4601),
+                          ("Spray Rose Giselle 60cm", 1, 120, 0.5885), ("Spray Rose Silva Pink 60cm", None, 120, 0.5885)],
+            "Massai": [("Spray Rose Madam Bombastic 60cm", 2, 500, 0.428), ("Spray Rose Madam Bombastic 70cm", 1, 200, 0.4601)],
+        }
+        for farm, ls in rows.items():
+            t = tpl.get(farm)
+            total = round(sum(st * pr for _n, _b, st, pr in ls), 2)
+            inv = Invoice(topup_id=0, country="Кения", client_code=(t.client_code if t else "LUMEN"),
+                          invoice_no="NW2026#052-IP", invoice_date="16.12.2026", awb="065-50234096", farm=farm,
+                          invoice_total_usd=total, usd_paid=0.0, alloc_mode=(t.alloc_mode if t else "value"),
+                          paid=False, paid_date="", est_usd=total, source_file="up:470",
+                          boxes_json=(t.boxes_json if t else None),
+                          note="в документе фермы по ошибке стоит № NW2026#043-IP — это #052 от 16.12 (внесено вручную 23.12)")
+            s.add(inv)
+            s.flush()
+            for n, b, st, pr in ls:
+                s.add(Line(invoice_id=inv.id, name=n, boxes=b, stems=st, price_usd=pr))
+        s.commit()
+    from .backup import mark_dirty
+    mark_dirty()
+    _store.update(fix_nextwave_052=True)
+
+
 def run():
-    for f in (add_expolanka, pay_expolanka, kikwetu_credit_524, add_rosas_10309, nikita_6491_credit, add_american_030534, pay_farms, broker_deposits, broker_refund_oct, drop_standing_locks, floratrack_rows, broker_buys_0812, arrivals_by_floratrack, drop_fake_broker_farm, fix_swapped_dates, meral_kg_0113, american_receipts_1215, pay_american_1612, pay_kenya_0353):
+    for f in (add_expolanka, pay_expolanka, kikwetu_credit_524, add_rosas_10309, nikita_6491_credit, add_american_030534, pay_farms, broker_deposits, broker_refund_oct, drop_standing_locks, floratrack_rows, broker_buys_0812, arrivals_by_floratrack, drop_fake_broker_farm, fix_swapped_dates, meral_kg_0113, american_receipts_1215, pay_american_1612, pay_kenya_0353, add_nextwave_052):
         try:
             f()
         except Exception as e:

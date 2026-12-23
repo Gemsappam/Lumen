@@ -33,6 +33,7 @@ def excel_to_text(data: bytes, filename: str = "") -> str:
         txt = re.sub(r"<\s*(br|/tr|/p)\s*/?>", "\n", txt, flags=re.I)
         txt = re.sub(r"<\s*/t[dh]\s*>", " | ", txt, flags=re.I)
         return re.sub(r"<[^>]+>", "", txt)
+    rows_by_sheet = _pick_invoice_sheet(rows_by_sheet, filename)
     out = []
     for title, rows in rows_by_sheet:
         rows = [r for r in rows if any(x for x in r)]
@@ -44,6 +45,27 @@ def excel_to_text(data: bytes, filename: str = "") -> str:
                 r = r[:-1]
             out.append(" | ".join(r))
     return "\n".join(out)
+
+
+def _pick_invoice_sheet(rows_by_sheet: list, filename: str = "") -> list:
+    """Farms keep ONE workbook and add a sheet per invoice (Nextwave: #043 … #052 in «invoice 1612.xls»). The AI then
+    reads the first sheet — an old invoice — and the bot calls the new one a duplicate. Several invoice sheets ->
+    keep one: the number named in the file name («…_052_AWB4096.xls»), else the highest invoice number."""
+    def nums(rows):
+        txt = " ".join(" ".join(r) for r in rows[:60])
+        return [int(x) for x in re.findall(r"#\s*0*(\d{1,5})", txt)]
+    inv = [(t, rows) for t, rows in rows_by_sheet if any(x for r in rows for x in r)
+           and re.search(r"invoice|factura|инвойс", " ".join(" ".join(r) for r in rows[:40]), re.I)]
+    inv = [(t, rows) for t, rows in inv if nums(rows)]
+    if len({max(nums(rows)) for _t, rows in inv}) < 2:      # one invoice (+ its packing sheet): keep everything
+        return rows_by_sheet
+    want = [int(x) for x in re.findall(r"(?<![\d])0*(\d{2,4})(?![\d])", re.sub(r"awb\s*\d+", "", filename.lower()))]
+    for t, rows in inv:
+        if want and any(n in want for n in nums(rows)):
+            return [(t, rows)]
+    scored = [(max(nums(rows) or [-1]), n, t, rows) for n, (t, rows) in enumerate(inv)]
+    best = max(scored, key=lambda x: (x[0], x[1]))
+    return [(best[2], best[3])]
 
 
 def looks_like_master(data: bytes) -> bool:

@@ -136,6 +136,8 @@ async def setup_menu_button():
 @dp.errors()
 async def on_error(event):
     import logging
+    if "message is not modified" in str(event.exception):   # same text pressed twice — harmless, nothing to show
+        return True
     logging.exception("handler error", exc_info=event.exception)
     err = f"{type(event.exception).__name__}: {str(event.exception)[:300]}"
     who = ""
@@ -1243,6 +1245,13 @@ def _same_content(d: dict, inv_id: int) -> bool:
         have = sorted((re.sub(r"\W", "", (l.name or "").lower()), int(l.stems or 0), round(float(l.price_usd or 0), 3))
                       for l in s.exec(select(Line).where(Line.invoice_id == inv_id)).all())
         tot = inv.invoice_total_usd
+        inv_no, inv_awb = inv.invoice_no or "", inv.awb or ""
+    from .calc import norm_awb as _na
+    dn = re.sub(r"\D", "", d.get("invoice_no") or "").lstrip("0")
+    if dn and dn != re.sub(r"\D", "", inv_no).lstrip("0"):
+        return False                         # standing orders repeat the same lines every week: number decides
+    if d.get("awb") and inv_awb and _na(d["awb"]) != _na(inv_awb):
+        return False
     new = sorted((re.sub(r"\W", "", (l.get("name") or "").lower()), int(l.get("stems") or 0),
                   round(float(l.get("price_usd") or 0), 3)) for l in d.get("lines") or [] if (l.get("stems") or 0) > 0)
     same_total = tot is not None and d.get("invoice_total_usd") is not None and abs(tot - d["invoice_total_usd"]) < 0.01

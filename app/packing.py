@@ -275,6 +275,17 @@ def pending() -> list:
 MIX_RE = re.compile(r"\b(mix|mixed|assorted|surtido)\b", re.I)   # «Select» = carnation grade, not a mix
 
 
+def _broker_fix(farm: str) -> str:
+    """Tessa / Plazoleta are bought through the broker: no farm invoice comes by itself — the buy is in BiFlorica."""
+    try:
+        from .api import is_broker_farm
+        if is_broker_farm(farm or ""):
+            return "это закупка брокера: перешли свежую выписку BiFlorica (и инвойс фермы для пакинга, если есть)"
+    except Exception:
+        pass
+    return ""
+
+
 def block_reason(s, inv):
     """Why this invoice's packing can't go to the chats -> (kind, what, fix) or None."""
     if inv.via_broker and not inv.packing_lines_json:
@@ -437,7 +448,7 @@ def blockers() -> list[dict]:
         ship(x["awb_key"], x["awb"], x.get("country"))["blockers"].append(
             {"farm": x["farm"], "kind": "no_invoice",
              "what": (x.get("note") or "нет инвойса") + (f" ({x['packs']} кор. в листе)" if x.get("packs") else ""),
-             "fix": "пришли инвойс фермы или «🚫 инвойса не будет»"})
+             "fix": (_broker_fix(x["farm"]) or "пришли инвойс фермы") + " или «🚫 инвойса не будет»"})
     with session() as s:
         for i in s.exec(select(Invoice)).all():
             if i.arrived_at or i.packing_sent:
